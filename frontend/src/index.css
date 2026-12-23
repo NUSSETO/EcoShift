@@ -1,3 +1,57 @@
+/* look: a copy of Home/look.css, written by Home/look.py. Do not change it here. */
+:root {
+  --look-bg: #f7f7f5;
+  --look-bar: #f0f0ed;
+  --look-card: #ffffff;
+  --look-soft: #f2f3f0;
+  --look-line: #e2e3df;
+  --look-line-strong: #c6c8c2;
+  --look-text: #17181a;
+  --look-quiet: #52565e;
+  --look-accent: #2563eb;
+  --look-on-accent: #ffffff;
+  --look-accent-soft: #ebf1fe;
+  --look-good: #166534;
+  --look-good-soft: #dcf5e4;
+  --look-warn: #8a4b00;
+  --look-warn-soft: #fcefd0;
+  --look-bad: #a82a1f;
+  --look-bad-soft: #fce4e0;
+  --look-shadow: 0 1px 2px rgba(20, 22, 26, 0.06), 0 4px 12px rgba(20, 22, 26, 0.04);
+  --look-radius: 12px;
+  --look-radius-small: 8px;
+  --look-font: system-ui, -apple-system, BlinkMacSystemFont, "PingFang TC", "Noto Sans TC", "Microsoft JhengHei", sans-serif;
+  --look-night: #10151f;
+  --look-night-card: #1a2130;
+  --look-night-line: #3a4456;
+  --look-night-text: #e9edf4;
+  --look-night-quiet: #9ba7b8;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    --look-bg: #121316;
+    --look-bar: #17191d;
+    --look-card: #1a1d22;
+    --look-soft: #21252c;
+    --look-line: #2a2e36;
+    --look-line-strong: #3d434f;
+    --look-text: #eceef2;
+    --look-quiet: #9ea4b0;
+    --look-accent: #60a5fa;
+    --look-on-accent: #0b101b;
+    --look-accent-soft: #222938;
+    --look-good: #86d9a5;
+    --look-good-soft: #193426;
+    --look-warn: #f0c070;
+    --look-warn-soft: #3a2e14;
+    --look-bad: #f5a094;
+    --look-bad-soft: #43221d;
+    --look-shadow: none;
+  }
+}
+/* end of look */
+
 :root {
   color-scheme: light dark;
   --page: #f5f6f4;
