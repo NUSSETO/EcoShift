@@ -2,7 +2,7 @@
 
 **Real-time UK Energy & Carbon Emissions Dashboard**
 
-🌐 **Live demo**: [https://ecoshift-frontend.netlify.app](https://ecoshift-frontend.netlify.app)
+**Runs on your own computer:** `./run_all.sh`, then open http://localhost:3000
 
 EcoShift monitors UK national electricity grid demand and carbon intensity in real time. It pairs live government data with a 24-hour XGBoost ML forecast, configurable threshold alerts, and downloadable CSV reports — all presented through a dark-themed React dashboard.
 
@@ -178,7 +178,9 @@ npm run dev -- --port 3000
 
 ---
 
-## Deployment
+## Deployment (optional)
+
+There is no public site. These are the settings to use if you want to host it yourself.
 
 ### Backend -> Render
 
@@ -195,7 +197,7 @@ npm run dev -- --port 3000
 | Variable | Value |
 |----------|-------|
 | `PYTHON_VERSION` | `3.11.0` |
-| `ALLOWED_ORIGINS` | `https://ecoshift-frontend.netlify.app` |
+| `ALLOWED_ORIGINS` | The address of your front end |
 | `PEAK_GRID_DRAW` | `250.0` |
 | `MAX_CARBON_EMISSIONS` | `150.0` |
 
