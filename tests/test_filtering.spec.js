@@ -54,22 +54,22 @@ test('one-page dashboard filters and sources', async ({ page }) => {
   await page.goto('/');
   await expect(page.getByRole('heading', { name: 'EcoShift' })).toBeVisible();
   await page.getByRole('button', { name: '英國' }).click();
-  await expect(page.getByText("Great Britain's electricity demand and CO2")).toBeVisible();
-  await expect(page.getByRole('heading', { name: 'Demand now' })).toBeVisible();
+  await expect(page.getByText('英國用電與二氧化碳排放')).toBeVisible();
+  await expect(page.getByRole('heading', { name: '現在用電' })).toBeVisible();
   await expect(page.locator('.recharts-surface')).toBeVisible();
 
-  await expect(page.getByRole('button', { name: '24 hours' })).toHaveAttribute('aria-pressed', 'true');
-  await page.getByRole('button', { name: '7 days' }).click();
-  await expect(page.getByRole('button', { name: '7 days' })).toHaveAttribute('aria-pressed', 'true');
-  await page.getByRole('button', { name: 'This month' }).click();
-  await expect(page.getByRole('button', { name: 'This month' })).toHaveAttribute('aria-pressed', 'true');
+  await expect(page.getByRole('button', { name: '過去 24 小時' })).toHaveAttribute('aria-pressed', 'true');
+  await page.getByRole('button', { name: '7 天' }).click();
+  await expect(page.getByRole('button', { name: '7 天' })).toHaveAttribute('aria-pressed', 'true');
+  await page.getByRole('button', { name: '這個月' }).click();
+  await expect(page.getByRole('button', { name: '這個月' })).toHaveAttribute('aria-pressed', 'true');
 
-  await page.getByRole('button', { name: 'CO2' }).click();
-  await expect(page.getByRole('button', { name: 'CO2' })).toHaveAttribute('aria-pressed', 'true');
-  await expect(page.getByText('tonnes CO2 per hour')).toBeVisible();
+  await page.getByRole('button', { name: '二氧化碳' }).click();
+  await expect(page.getByRole('button', { name: '二氧化碳' })).toHaveAttribute('aria-pressed', 'true');
+  await expect(page.getByText('公噸 CO2/小時')).toBeVisible();
 
-  await page.getByText('Where the numbers come from').click();
-  await expect(page.getByText('Elexon for the last day')).toBeVisible();
+  await page.getByText('資料來源與說明').click();
+  await expect(page.getByText('過去一天取自 Elexon')).toBeVisible();
   await expect(page.getByText('Carbon Intensity API')).toBeVisible();
 });
 

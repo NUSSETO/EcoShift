@@ -14,11 +14,11 @@ const UK = 'Europe/London';
 
 function ukParts(iso) {
     const dt = new Date(iso);
-    const parts = new Intl.DateTimeFormat('en-GB', {
+    const parts = new Intl.DateTimeFormat('zh-TW', {
         timeZone: UK,
         weekday: 'short',
         day: 'numeric',
-        month: 'short',
+        month: 'numeric',
         hour: '2-digit',
         minute: '2-digit',
         hour12: false,
@@ -36,7 +36,7 @@ function ukParts(iso) {
 
 function formatUkTime(iso) {
     const p = ukParts(iso);
-    return `${p.weekday} ${p.day} ${p.month}, ${p.hour}:${p.minute}`;
+    return `${p.month}/${p.day}（${p.weekday}）${p.hour}:${p.minute}`;
 }
 
 function useChartColors() {
@@ -60,7 +60,7 @@ function useChartColors() {
 function tickText(p, timeRange) {
     if (timeRange === '24H') return `${p.hour}:${p.minute}`;
     if (p.hour !== '00') return '';
-    return timeRange === '7D' ? `${p.weekday} ${p.day}` : `${p.day} ${p.month}`;
+    return timeRange === '7D' ? `${p.month}/${p.day} ${p.weekday}` : `${p.month}/${p.day}`;
 }
 
 function prepareChartData(timeseries, metricType, timeRange) {
@@ -99,14 +99,14 @@ function ChartTooltip({ active, payload, unit, decimals }) {
     const measured = row.actual;
     const forecast = row.predicted;
     const value = measured != null ? measured : forecast;
-    const kind = measured != null ? 'Measured' : (forecast != null ? 'Forecast' : null);
+    const kind = measured != null ? '實際' : (forecast != null ? '預測' : null);
     return (
         <div className="chart-tooltip">
-            <p>{row.fullDate}</p>
+            <p>{row.fullDate}（英國時間）</p>
             {kind == null || value == null ? (
-                <p>No reading</p>
+                <p>無資料</p>
             ) : (
-                <p>{kind}: {value.toLocaleString('en-GB', { minimumFractionDigits: decimals, maximumFractionDigits: decimals })} {unit}</p>
+                <p>{kind}：{value.toLocaleString('zh-TW', { minimumFractionDigits: decimals, maximumFractionDigits: decimals })} {unit}</p>
             )}
         </div>
     );
@@ -116,8 +116,8 @@ function ChartTooltip({ active, payload, unit, decimals }) {
 function BorderLabel({ viewBox, colors }) {
     return (
         <g fontSize={13} fontWeight={600}>
-            <text x={viewBox.x - 8} y={viewBox.y - 8} textAnchor="end" fill={colors.measured}>Measured</text>
-            <text x={viewBox.x + 8} y={viewBox.y - 8} fill={colors.forecast}>Forecast</text>
+            <text x={viewBox.x - 8} y={viewBox.y - 8} textAnchor="end" fill={colors.measured}>實際</text>
+            <text x={viewBox.x + 8} y={viewBox.y - 8} fill={colors.forecast}>預測</text>
         </g>
     );
 }
@@ -127,13 +127,13 @@ export default function OverlayChart({ data, metric, timeRange }) {
     const longRange = timeRange !== '24H';
     const chartData = prepareChartData(data, metric, timeRange);
     const hasAnyData = chartData.some((p) => p.actual != null || p.predicted != null);
-    const unit = metric === 'energy_draw' ? 'GW' : 'tonnes CO2 per hour';
+    const unit = metric === 'energy_draw' ? 'GW' : '公噸 CO2/小時';
     const decimals = metric === 'energy_draw' ? 1 : 0;
 
     if (!hasAnyData) {
         return (
             <div className="chart-empty" role="status">
-                <p>No data for this range.</p>
+                <p>此時間範圍無資料。</p>
             </div>
         );
     }
@@ -167,7 +167,7 @@ export default function OverlayChart({ data, metric, timeRange }) {
                         tickLine={false}
                         width={metric === 'energy_draw' ? 48 : 56}
                         tickCount={6}
-                        tickFormatter={(value) => value.toLocaleString('en-GB')}
+                        tickFormatter={(value) => value.toLocaleString('zh-TW')}
                         label={{
                             value: unit,
                             angle: -90,

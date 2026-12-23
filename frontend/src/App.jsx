@@ -15,7 +15,7 @@ function finite(value) {
 }
 
 function ukHourMinute(iso) {
-  return new Intl.DateTimeFormat('en-GB', {
+  return new Intl.DateTimeFormat('zh-TW', {
     timeZone: UK,
     hour: '2-digit',
     minute: '2-digit',
@@ -35,9 +35,10 @@ function ukDateKey(iso) {
 
 function formatAge(ms) {
   const minutes = Math.max(0, Math.round(ms / 60000));
-  if (minutes < 60) return `${minutes} min ago`;
+  if (minutes < 1) return '剛剛';
+  if (minutes < 60) return `${minutes} 分鐘前`;
   const hours = Math.round(minutes / 60);
-  return hours === 1 ? '1 hour ago' : `${hours} hours ago`;
+  return `${hours} 小時前`;
 }
 
 function latestActual(timeseries) {
@@ -56,18 +57,18 @@ function findByTime(timeseries, iso) {
 function demandNote(nowGw, yesterdayGw) {
   if (!finite(nowGw) || !finite(yesterdayGw)) return '';
   const diff = nowGw - yesterdayGw;
-  if (Math.abs(diff) < 0.05) return 'same as yesterday at this hour';
+  if (Math.abs(diff) < 0.05) return '與昨天同時段相近';
   const amount = Math.abs(diff).toFixed(1);
   return diff > 0
-    ? `${amount} GW more than yesterday at this hour`
-    : `${amount} GW less than yesterday at this hour`;
+    ? `比昨天同時段高 ${amount} GW`
+    : `比昨天同時段低 ${amount} GW`;
 }
 
 function co2Band(grams) {
   if (!finite(grams)) return '';
-  if (grams < 100) return 'low (under 100)';
-  if (grams <= 200) return 'medium (100 to 200)';
-  return 'high (over 200)';
+  if (grams < 100) return '低（低於 100）';
+  if (grams <= 200) return '中（100 至 200）';
+  return '高（高於 200）';
 }
 
 function nextPeak(timeseries, latestTs) {
@@ -83,8 +84,8 @@ function nextPeak(timeseries, latestTs) {
 }
 
 function peakWhen(peakTs, nowMs) {
-  const day = ukDateKey(peakTs) === ukDateKey(nowMs) ? 'today' : 'tomorrow';
-  return `forecast for ${day} ${ukHourMinute(peakTs)} UK time`;
+  const day = ukDateKey(peakTs) === ukDateKey(nowMs) ? '今天' : '明天';
+  return `預測${day} ${ukHourMinute(peakTs)} 英國時間`;
 }
 
 // Hours up to the last reading for which the source has no value.
@@ -103,16 +104,16 @@ function dataStatus(latestTs, nowMs) {
   const hoursOld = ageMs / 3600000;
   if (hoursOld > 3) {
     const hours = Math.max(1, Math.round(hoursOld));
-    return { text: `Data is ${hours} hours old`, stale: true };
+    return { text: `資料已逾 ${hours} 小時`, stale: true };
   }
   return {
-    text: `Data up to ${from}-${to} UK time, ${formatAge(ageMs)}`,
+    text: `資料至 ${from}–${to} 英國時間・${formatAge(ageMs)}`,
     stale: false,
   };
 }
 
 function tonnes(value) {
-  return Math.round(value).toLocaleString('en-GB');
+  return Math.round(value).toLocaleString('zh-TW');
 }
 
 function accuracyLine(accuracy, metric) {
@@ -120,9 +121,9 @@ function accuracyLine(accuracy, metric) {
   if (!block || !finite(block.mae) || !finite(block.baseline_mae)) return null;
   const days = finite(accuracy?.backtest_days) ? accuracy.backtest_days : 14;
   if (metric === 'energy_draw') {
-    return `On average the forecast is off by ${block.mae.toFixed(1)} GW (last ${days} days). Repeating yesterday would be off by ${block.baseline_mae.toFixed(1)} GW.`;
+    return `預測平均誤差 ${block.mae.toFixed(1)} GW（過去 ${days} 天）；若沿用昨天同時段，誤差為 ${block.baseline_mae.toFixed(1)} GW。`;
   }
-  return `On average the forecast is off by ${tonnes(block.mae)} tonnes per hour (last ${days} days). Repeating yesterday would be off by ${tonnes(block.baseline_mae)}.`;
+  return `預測平均誤差每小時 ${tonnes(block.mae)} 公噸（過去 ${days} 天）；若沿用昨天同時段，誤差為 ${tonnes(block.baseline_mae)} 公噸。`;
 }
 
 function RegionSwitch({ region, setRegion }) {
@@ -204,22 +205,22 @@ function DownloadMenu({ timeRange, disabled }) {
         disabled={disabled}
         onClick={() => setOpen((v) => !v)}
       >
-        Download CSV
+        下載 CSV
       </button>
       {open && (
         <div className="download-menu" role="menu">
           <button type="button" role="menuitem" onClick={() => download('timeseries', timeRange)}>
-            This chart
+            目前圖表
           </button>
           <button type="button" role="menuitem" onClick={() => download('summary', summaryRange)}>
-            Daily summary
+            每日摘要
           </button>
           <button type="button" role="menuitem" onClick={() => download('forecast', timeRange)}>
-            Forecast
+            預測
           </button>
         </div>
       )}
-      {failed && <span className="download-fail">Download failed</span>}
+      {failed && <span className="download-fail">下載失敗</span>}
     </div>
   );
 }
@@ -297,8 +298,8 @@ export default function App() {
   let headerNote = '';
   if (error && data) {
     headerNote = dataRange && dataRange !== timeRange
-      ? 'Could not load this range. Showing the last data.'
-      : 'Could not refresh. Showing the last data.';
+      ? '無法載入此時間範圍，目前顯示上次紀錄。'
+      : '無法更新資料，目前顯示上次紀錄。';
   }
 
   return (
@@ -307,7 +308,7 @@ export default function App() {
         <div className="brand">
           <h1>EcoShift</h1>
           <RegionSwitch region={region} setRegion={setRegion} />
-          <p>Great Britain&apos;s electricity demand and CO2</p>
+          <p>英國用電與二氧化碳排放</p>
         </div>
         <div className="header-right">
           {headerNote && <span className="header-note">{headerNote}</span>}
@@ -322,27 +323,27 @@ export default function App() {
       </header>
 
       {loading && !data ? (
-        <p className="page-message">Loading...</p>
+        <p className="page-message">載入中...</p>
       ) : error && !data ? (
         <div className="page-message" role="alert">
-          <p>Could not reach the server.</p>
-          <button type="button" onClick={retry}>Try again</button>
+          <p>無法連線至伺服器。</p>
+          <button type="button" onClick={retry}>重試</button>
         </div>
       ) : (
         <>
           <section className="tiles">
             <article className="tile">
-              <h2>Demand now</h2>
+              <h2>現在用電</h2>
               <p className="tile-value">{finite(demandNow) ? `${demandNow.toFixed(1)} GW` : DASH}</p>
               <p className="tile-note">{demandNote(demandNow, yesterdayDemand) || DASH}</p>
             </article>
             <article className="tile">
-              <h2>CO2 per kWh now</h2>
+              <h2>每度電的二氧化碳</h2>
               <p className="tile-value">{finite(intensity) ? `${Math.round(intensity)} g` : DASH}</p>
               <p className="tile-note">{co2Band(intensity) || DASH}</p>
             </article>
             <article className="tile">
-              <h2>Next peak</h2>
+              <h2>下一個尖峰</h2>
               <p className="tile-value">{peak ? `${peak.value.toFixed(1)} GW` : DASH}</p>
               <p className="tile-note">{peak ? peakWhen(peak.timestamp, nowMs) : DASH}</p>
             </article>
@@ -361,16 +362,16 @@ export default function App() {
 
           <p className="accuracy">
             {line}
-            {missing > 0 && ` The source has no ${metric === 'energy_draw' ? 'demand' : 'CO2'} data for ${missing} of the hours shown.`}
+            {missing > 0 && `顯示的時段中有 ${missing} 小時缺少來源的${metric === 'energy_draw' ? '用電' : '二氧化碳'}資料。`}
           </p>
 
           <details className="sources">
-            <summary>Where the numbers come from</summary>
+            <summary>資料來源與說明</summary>
             <ul>
-              <li>Demand: Elexon for the last day, every half hour; NESO before that.</li>
-              <li>CO2 per kWh: Carbon Intensity API.</li>
-              <li>Tonnes per hour = demand in GW times CO2 per kWh.</li>
-              <li>The forecast is the method with the smallest recent error: a trained model, same hour yesterday, or same hour last week.</li>
+              <li>用電：過去一天取自 Elexon（每半小時一筆），更早之前取自 NESO。</li>
+              <li>每度電二氧化碳：Carbon Intensity API。</li>
+              <li>每小時排放公噸數 = 用電（GW）× 每度電二氧化碳（g）。</li>
+              <li>預測採用近期誤差最小的方法：訓練模型、昨天同時段或上週同時段。</li>
             </ul>
           </details>
         </>
