@@ -150,7 +150,6 @@ class EnergyForecaster:
         last_energy = last_known(hourly["energy_draw"], last_time)
         last_carbon = last_known(hourly["carbon_emissions"], last_time)
 
-        device_id = "site_001"
         timezone = "UTC"
         range_start = (last_time - pd.Timedelta(hours=24)).strftime("%Y-%m-%dT%H:%M:%SZ")
         range_end = (last_time + pd.Timedelta(hours=24)).strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -209,8 +208,8 @@ class EnergyForecaster:
             _max_grid = _settings.peak_grid_draw
             _max_carbon = _settings.max_carbon_emissions
         except ImportError:
-            _max_grid = float(os.getenv("PEAK_GRID_DRAW", "300.0"))
-            _max_carbon = float(os.getenv("MAX_CARBON_EMISSIONS", "60.0"))
+            _max_grid = float(os.getenv("PEAK_GRID_DRAW", "40.0"))
+            _max_carbon = float(os.getenv("MAX_CARBON_EMISSIONS", "6000.0"))
 
         active_alerts = []
         for ts_data in timeseries:
@@ -226,7 +225,7 @@ class EnergyForecaster:
                     "severity": "CRITICAL",
                     "threshold_value": _max_grid,
                     "triggered_value": p_energy,
-                    "message": f"Forecast peak grid draw exceeded the {_max_grid} kWh maximum threshold.",
+                    "message": f"Forecast demand exceeded the {_max_grid} GW limit.",
                 })
             p_carbon = ts_data["carbon_emissions"]["predicted"]
             if p_carbon is not None and p_carbon > _max_carbon:
@@ -238,19 +237,18 @@ class EnergyForecaster:
                     "severity": "CRITICAL",
                     "threshold_value": _max_carbon,
                     "triggered_value": p_carbon,
-                    "message": f"Forecast carbon emissions exceeded the {_max_carbon} kgCO2 threshold.",
+                    "message": f"Forecast carbon emissions exceeded the {_max_carbon} t/h limit.",
                 })
 
         return {
             "metadata": {
-                "device_or_site_id": device_id,
                 "timezone": timezone,
                 "range_start": range_start,
                 "range_end": range_end,
                 "latest_actual": last_ts_str,
                 "units": {
-                    "energy_draw": "kWh",
-                    "carbon_emissions": "kgCO2",
+                    "energy_draw": "GW",
+                    "carbon_emissions": "tCO2/h",
                 },
             },
             "timeseries": timeseries,

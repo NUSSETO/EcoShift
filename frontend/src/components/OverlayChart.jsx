@@ -1,3 +1,4 @@
+import { useEffect, useState } from 'react';
 import {
     LineChart,
     Line,
@@ -5,48 +6,79 @@ import {
     YAxis,
     CartesianGrid,
     Tooltip,
-    Legend,
     ResponsiveContainer,
-    ReferenceLine
+    ReferenceLine,
 } from 'recharts';
-import { useSettings } from '../context/useSettings';
 
-function prepareChartData(timeseries, metricType, unitPreference) {
+const UK = 'Europe/London';
+
+function ukParts(iso) {
+    const dt = new Date(iso);
+    const parts = new Intl.DateTimeFormat('en-GB', {
+        timeZone: UK,
+        weekday: 'short',
+        day: 'numeric',
+        month: 'short',
+        hour: '2-digit',
+        minute: '2-digit',
+        hour12: false,
+        hourCycle: 'h23',
+    }).formatToParts(dt);
+    const get = (type) => parts.find((p) => p.type === type)?.value ?? '';
+    return {
+        weekday: get('weekday'),
+        day: get('day'),
+        month: get('month'),
+        hour: get('hour'),
+        minute: get('minute'),
+    };
+}
+
+function formatUkTime(iso) {
+    const p = ukParts(iso);
+    return `${p.weekday} ${p.day} ${p.month}, ${p.hour}:${p.minute}`;
+}
+
+function useChartColors() {
+    const read = () => {
+        const dark = window.matchMedia('(prefers-color-scheme: dark)').matches;
+        return dark
+            ? { measured: '#6aa9ff', forecast: '#f0a05a', quiet: '#a3aba2', line: '#343a34', text: '#e9ece6', card: '#1e221e' }
+            : { measured: '#1f6fd6', forecast: '#c2570c', quiet: '#626a63', line: '#dfe2da', text: '#1f2420', card: '#ffffff' };
+    };
+    const [colors, setColors] = useState(read);
+    useEffect(() => {
+        const mq = window.matchMedia('(prefers-color-scheme: dark)');
+        const onChange = () => setColors(read());
+        mq.addEventListener('change', onChange);
+        return () => mq.removeEventListener('change', onChange);
+    }, []);
+    return colors;
+}
+
+// 24 hours: clock times. 7 days: day names. The month: dates.
+function tickText(p, timeRange) {
+    if (timeRange === '24H') return `${p.hour}:${p.minute}`;
+    if (p.hour !== '00') return '';
+    return timeRange === '7D' ? `${p.weekday} ${p.day}` : `${p.day} ${p.month}`;
+}
+
+function prepareChartData(timeseries, metricType, timeRange) {
     if (!timeseries) return [];
 
-    const divisor = unitPreference === 'large' ? 1000 : 1;
-
-    const points = timeseries.map(item => {
-        const dt = new Date(item.timestamp);
-
-        const isMidnight = dt.getHours() === 0 && dt.getMinutes() === 0;
-        const xAxisLabel = isMidnight
-            ? dt.toLocaleDateString([], { month: 'short', day: 'numeric' })
-            : dt.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
-
-        const fullDate = dt.toLocaleDateString([], { month: 'short', day: 'numeric', year: 'numeric' })
-            + ' '
-            + dt.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', timeZoneName: 'short' });
-
+    const points = timeseries.map((item) => {
+        const p = ukParts(item.timestamp);
         const rawActual = item[metricType]?.actual;
         const rawPredicted = item[metricType]?.predicted;
-        const hoverSource = rawActual ?? rawPredicted;
-
         return {
-            // Keep the unique UTC ISO timestamp as XAxis key so DST fall-back hours never collide
             timestamp: item.timestamp,
-            xAxisLabel: xAxisLabel,
-            fullDate: fullDate,
-            actual: rawActual != null ? rawActual / divisor : null,
-            predicted: rawPredicted != null ? rawPredicted / divisor : null,
-            // Preserve null for missing hours so the Y-axis domain is never pulled down to 0
-            _hoverTracker: hoverSource != null ? hoverSource / divisor : null,
+            tick: tickText(p, timeRange),
+            fullDate: formatUkTime(item.timestamp),
+            actual: rawActual != null && Number.isFinite(rawActual) ? rawActual : null,
+            predicted: rawPredicted != null && Number.isFinite(rawPredicted) ? rawPredicted : null,
         };
     });
 
-    // Bridge the visual gap only when a future forecast actually exists: at the
-    // transition point (last actual data point), set predicted = actual so the
-    // dashed line starts exactly where the solid line ends.
     let lastActualIdx = -1;
     for (let i = points.length - 1; i >= 0; i--) {
         if (points[i].actual != null) {
@@ -55,158 +87,124 @@ function prepareChartData(timeseries, metricType, unitPreference) {
         }
     }
     if (lastActualIdx >= 0) {
-        const hasFuturePrediction = points.slice(lastActualIdx + 1).some(p => p.predicted != null);
-        if (hasFuturePrediction) {
-            points[lastActualIdx].predicted = points[lastActualIdx].actual;
-        }
+        const hasFuture = points.slice(lastActualIdx + 1).some((pt) => pt.predicted != null);
+        if (hasFuture) points[lastActualIdx].predicted = points[lastActualIdx].actual;
     }
-
     return points;
 }
 
-function CustomTooltip({ active, payload, unitLabel, decimals }) {
-    if (active && payload && payload.length) {
-        const visibleEntries = payload.filter(entry => entry.dataKey !== '_hoverTracker');
-        return (
-            <div style={{ backgroundColor: 'rgba(11, 15, 25, 0.92)', border: '1px solid #2c3445', borderRadius: '8px', padding: '10px' }}>
-                <p style={{ color: '#e6edf3', margin: '0 0 5px 0', fontWeight: 'bold' }}>{payload[0].payload.fullDate}</p>
-                {visibleEntries.length === 0 ? (
-                    <p style={{ color: '#8b949e', margin: 0 }}>No observation recorded</p>
-                ) : (
-                    visibleEntries.map((entry, index) => (
-                        <p key={`item-${index}`} style={{ color: entry.color, margin: 0 }}>
-                            {entry.name}: {entry.value != null ? `${entry.value.toFixed(decimals)} ${unitLabel}` : 'N/A'}
-                        </p>
-                    ))
-                )}
-            </div>
-        );
-    }
-    return null;
+function ChartTooltip({ active, payload, unit, decimals }) {
+    if (!active || !payload || !payload.length) return null;
+    const row = payload[0].payload;
+    const measured = row.actual;
+    const forecast = row.predicted;
+    const value = measured != null ? measured : forecast;
+    const kind = measured != null ? 'Measured' : (forecast != null ? 'Forecast' : null);
+    return (
+        <div className="chart-tooltip">
+            <p>{row.fullDate}</p>
+            {kind == null || value == null ? (
+                <p>No reading</p>
+            ) : (
+                <p>{kind}: {value.toLocaleString('en-GB', { minimumFractionDigits: decimals, maximumFractionDigits: decimals })} {unit}</p>
+            )}
+        </div>
+    );
 }
 
-export default function OverlayChart({ data, metric }) {
-    const { settings } = useSettings();
-    const isLarge = settings.unitPreference === 'large';
-    const chartData = prepareChartData(data, metric, settings.unitPreference);
-    const hasAnyData = chartData.some(p => p.actual != null || p.predicted != null);
+// Names both lines at the border between them, where neither line can run through the words.
+function BorderLabel({ viewBox, colors }) {
+    return (
+        <g fontSize={13} fontWeight={600}>
+            <text x={viewBox.x - 8} y={viewBox.y - 8} textAnchor="end" fill={colors.measured}>Measured</text>
+            <text x={viewBox.x + 8} y={viewBox.y - 8} fill={colors.forecast}>Forecast</text>
+        </g>
+    );
+}
 
-    // Thresholds in Settings are already stored in the active display unit
-    // (kWh / kgCO2 in standard mode; MWh / Tonnes CO2 in large mode).
-    const alertThreshold = settings.thresholds[metric];
-    const decimals = isLarge ? 3 : 2;
-
-    // Unit label for tooltip and Y-axis
-    const unitLabel = metric === 'energy_draw'
-        ? (isLarge ? 'MWh' : 'kWh')
-        : (isLarge ? 'Tonnes CO₂' : 'kgCO₂');
-
-    // Choose colors based on the selected metric
-    const actualColor = metric === 'energy_draw' ? '#00e1ff' : '#00ff88';
-    const predictedColor = metric === 'energy_draw' ? '#6f7db1' : '#6bb489';
+export default function OverlayChart({ data, metric, timeRange }) {
+    const colors = useChartColors();
+    const longRange = timeRange !== '24H';
+    const chartData = prepareChartData(data, metric, timeRange);
+    const hasAnyData = chartData.some((p) => p.actual != null || p.predicted != null);
+    const unit = metric === 'energy_draw' ? 'GW' : 'tonnes CO2 per hour';
+    const decimals = metric === 'energy_draw' ? 1 : 0;
 
     if (!hasAnyData) {
         return (
-            <div className="chart-wrapper chart-empty-state" role="status">
-                <p>No data available for this time range.</p>
+            <div className="chart-empty" role="status">
+                <p>No data for this range.</p>
             </div>
         );
     }
 
-    const labelByTimestamp = new Map(chartData.map(d => [d.timestamp, d.xAxisLabel]));
-
-    const renderCustomActiveDot = (props, color, dataKey) => {
-        const { cx, cy, payload } = props;
-        if (payload && payload[dataKey] == null) {
-            return null;
-        }
-        return <circle cx={cx} cy={cy} r={6} fill={color} strokeWidth={0} />;
-    };
+    const lastMeasured = chartData.findLast((p) => p.actual != null)?.timestamp;
+    const tickByTs = new Map(chartData.map((d) => [d.timestamp, d.tick]));
+    const ticks = longRange
+        ? chartData.filter((d) => d.tick).map((d) => d.timestamp)
+        : undefined;
 
     return (
-        <div className="chart-wrapper">
+        <div className="chart-fill">
             <ResponsiveContainer width="100%" height="100%">
-                <LineChart
-                    data={chartData}
-                    margin={{
-                        top: 20,
-                        right: 30,
-                        left: 20,
-                        bottom: 10,
-                    }}
-                >
-                    <CartesianGrid strokeDasharray="3 3" stroke="#2c3445" vertical={false} />
+                <LineChart data={chartData} margin={{ top: 28, right: 28, left: 8, bottom: 4 }}>
+                    <CartesianGrid stroke={colors.line} vertical={false} />
                     <XAxis
                         dataKey="timestamp"
-                        tickFormatter={(value) => labelByTimestamp.get(value) ?? value}
-                        stroke="#8b949e"
-                        tick={{ fill: '#8b949e' }}
-                        tickMargin={10}
+                        ticks={ticks}
+                        interval="preserveStart"
+                        minTickGap={longRange ? 20 : 36}
+                        tickFormatter={(value) => tickByTs.get(value) || ''}
+                        stroke={colors.quiet}
+                        tick={{ fill: colors.quiet, fontSize: 12 }}
+                        tickMargin={8}
                         axisLine={false}
                     />
                     <YAxis
-                        stroke="#8b949e"
-                        tick={{ fill: '#8b949e' }}
+                        stroke={colors.quiet}
+                        tick={{ fill: colors.quiet, fontSize: 12 }}
                         axisLine={false}
                         tickLine={false}
-                        tickFormatter={(val) => {
-                            if (!isLarge) return `${val}`;
-                            const num = Number(val);
-                            return Math.abs(num) > 0 && Math.abs(num) < 0.1 ? num.toFixed(3) : num.toFixed(2);
+                        width={metric === 'energy_draw' ? 48 : 56}
+                        tickCount={6}
+                        tickFormatter={(value) => value.toLocaleString('en-GB')}
+                        label={{
+                            value: unit,
+                            angle: -90,
+                            position: 'insideLeft',
+                            fill: colors.quiet,
+                            fontSize: 12,
                         }}
-                        label={{ value: unitLabel, angle: -90, position: 'insideLeft', fill: '#8b949e', fontSize: 12, dx: -5 }}
                     />
-                    <Tooltip content={<CustomTooltip unitLabel={unitLabel} decimals={decimals} />} />
-                    <Legend wrapperStyle={{ paddingTop: '20px' }} />
-
-                    {/* Threshold Line */}
-                    {Number.isFinite(alertThreshold) && (
+                    <Tooltip content={<ChartTooltip unit={unit} decimals={decimals} />} />
+                    {lastMeasured && (
                         <ReferenceLine
-                            y={alertThreshold}
-                            label={{ position: 'top', value: 'Threshold', fill: '#ff3366', fontSize: 12 }}
-                            stroke="#ff3366"
-                            strokeDasharray="3 3"
-                            strokeWidth={2}
+                            x={lastMeasured}
+                            stroke={colors.quiet}
+                            strokeWidth={1}
+                            label={<BorderLabel colors={colors} />}
                         />
                     )}
-
-                    {/* Actual line (solid) */}
                     <Line
                         type="monotone"
                         dataKey="actual"
-                        stroke={actualColor}
-                        strokeWidth={3}
-                        dot={{ r: 4, fill: actualColor, strokeWidth: 0 }}
-                        activeDot={(props) => renderCustomActiveDot(props, actualColor, 'actual')}
-                        name="Actual"
+                        stroke={colors.measured}
+                        strokeWidth={2}
+                        dot={false}
+                        activeDot={{ r: 4, fill: colors.measured, strokeWidth: 0 }}
                         connectNulls={false}
-                        isAnimationActive={true}
+                        isAnimationActive={false}
                     />
-
-                    {/* Predicted line (dashed) overlaying the same axis */}
                     <Line
                         type="monotone"
                         dataKey="predicted"
-                        stroke={predictedColor}
-                        strokeWidth={3}
+                        stroke={colors.forecast}
+                        strokeWidth={2}
                         strokeDasharray="5 5"
                         dot={false}
-                        activeDot={(props) => renderCustomActiveDot(props, predictedColor, 'predicted')}
-                        name="Predicted"
+                        activeDot={{ r: 4, fill: colors.forecast, strokeWidth: 0 }}
                         connectNulls={true}
-                        isAnimationActive={true}
-                    />
-
-                    {/* Invisible tracker line to ensure hover Voronoi nodes exist across entire chart */}
-                    <Line
-                        type="monotone"
-                        dataKey="_hoverTracker"
-                        stroke="transparent"
-                        dot={false}
-                        activeDot={false}
                         isAnimationActive={false}
-                        name="_hoverTracker"
-                        legendType="none"
                     />
                 </LineChart>
             </ResponsiveContainer>

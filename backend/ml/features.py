@@ -55,17 +55,15 @@ def prepare_hourly(df: pd.DataFrame) -> pd.DataFrame:
     out = out.drop_duplicates(subset=["datetime"], keep="last")
 
     if "energy_draw" not in out.columns:
-        if "energy_draw_kwh" in out.columns:
-            out["energy_draw"] = out["energy_draw_kwh"]
+        if "demand_gw" in out.columns:
+            out["energy_draw"] = out["demand_gw"]
         else:
-            out["energy_draw"] = (
-                out.get("solar_kwh", 0) + out.get("wind_kwh", 0) + out.get("grid_kwh", 0)
-            )
+            out["energy_draw"] = float("nan")
     if "carbon_emissions" not in out.columns:
-        if "carbon_emissions_kg" in out.columns:
-            out["carbon_emissions"] = out["carbon_emissions_kg"]
+        if "carbon_t" in out.columns:
+            out["carbon_emissions"] = out["carbon_t"]
         else:
-            out["carbon_emissions"] = out.get("grid_kwh", 0) * 0.45
+            out["carbon_emissions"] = float("nan")
 
     out = out.set_index("datetime")[["energy_draw", "carbon_emissions"]].astype(float)
     if out.empty:

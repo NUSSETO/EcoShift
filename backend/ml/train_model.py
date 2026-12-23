@@ -238,7 +238,7 @@ def _atomic_write_model(path: Path, payload: dict) -> None:
 
 
 def main():
-    data_file = _ML_DIR.parent / "data" / "historical_data.parquet"
+    data_file = _ML_DIR.parent / "data" / "demand.parquet"
     logger.info("Loading data from %s...", data_file)
     if not data_file.exists():
         logger.error("Data file not found at %s. Please run data ingest first.", data_file)
@@ -309,7 +309,7 @@ def main():
     }
 
     metrics_file = _ML_DIR / "model_metrics.json"
-    model_file = _ML_DIR / "forecaster.pkl"
+    model_file = _ML_DIR / "forecaster_gw.pkl"
     _atomic_write_model(model_file, artifact)
     _atomic_write_json(metrics_file, metrics)
     logger.info("Saved honest 24-hour metrics to %s", metrics_file.name)

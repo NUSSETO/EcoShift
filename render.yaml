@@ -10,8 +10,8 @@ services:
       - key: PYTHON_VERSION
         value: "3.10.0"
       - key: MAX_CARBON_EMISSIONS
-        value: "150.0"
+        value: "6000.0"
       - key: PEAK_GRID_DRAW
-        value: "250.0"
+        value: "40.0"
       - key: ALLOWED_ORIGINS
         value: "https://ecoshift-frontend.netlify.app"

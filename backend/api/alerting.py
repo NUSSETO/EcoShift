@@ -1,14 +1,4 @@
-"""
-Backend threshold evaluation for the /timeseries endpoint.
-
-Note: The primary alert system runs client-side in App.jsx for instant
-reactivity to Settings changes. This module provides server-side alerts
-appended to the API response for completeness.
-
-Thresholds are configurable via environment variables:
-    PEAK_GRID_DRAW       (default 300.0 kWh)
-    MAX_CARBON_EMISSIONS (default 60.0 kgCO2)
-"""
+"""Threshold checks for the latest actual hour."""
 
 from api.config import settings
 import logging
@@ -22,7 +12,7 @@ logger = logging.getLogger(__name__)
 
 def _to_utc_iso(ts) -> str:
     """Normalize a datetime, pandas Timestamp, or ISO string to UTC ISO-8601 ('...Z')."""
-    if ts is None or ts != ts:  # handles None, float('nan'), and pd.NaT
+    if ts is None or ts != ts:
         logger.warning("Alert received missing or NaN timestamp (%r); falling back to current UTC time", ts)
         return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     if isinstance(ts, datetime):
@@ -57,9 +47,6 @@ def _safe_float(value) -> Optional[float]:
 
 
 def evaluate_thresholds(actual_data_point: dict) -> list:
-    """
-    Evaluates the actual metrics against configured thresholds to generate alerts.
-    """
     alerts = []
 
     max_carbon = settings.max_carbon_emissions
@@ -67,9 +54,7 @@ def evaluate_thresholds(actual_data_point: dict) -> list:
 
     timestamp = _to_utc_iso(actual_data_point.get("timestamp"))
 
-    # Energy Draw
-    actual_grid = _safe_float(actual_data_point.get("energy_draw_kwh"))
-
+    actual_grid = _safe_float(actual_data_point.get("demand_gw"))
     if actual_grid is not None and actual_grid > max_grid_draw:
         alerts.append({
             "alert_id": f"alt_{uuid.uuid4().hex[:8]}",
@@ -78,11 +63,10 @@ def evaluate_thresholds(actual_data_point: dict) -> list:
             "severity": "CRITICAL",
             "threshold_value": max_grid_draw,
             "triggered_value": round(actual_grid, 2),
-            "message": f"Peak grid draw exceeded the {max_grid_draw} kWh maximum threshold."
+            "message": f"Demand exceeded the {max_grid_draw} GW limit.",
         })
 
-    # Carbon Emissions
-    actual_carbon = _safe_float(actual_data_point.get("carbon_emissions_kg"))
+    actual_carbon = _safe_float(actual_data_point.get("carbon_t"))
     if actual_carbon is not None and actual_carbon > max_carbon:
         alerts.append({
             "alert_id": f"alt_{uuid.uuid4().hex[:8]}",
@@ -91,7 +75,7 @@ def evaluate_thresholds(actual_data_point: dict) -> list:
             "severity": "CRITICAL",
             "threshold_value": max_carbon,
             "triggered_value": round(actual_carbon, 2),
-            "message": f"Carbon emissions exceeded the {max_carbon} kgCO2 threshold."
+            "message": f"Carbon emissions exceeded the {max_carbon} t/h limit.",
         })
 
     return alerts

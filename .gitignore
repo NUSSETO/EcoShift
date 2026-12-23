@@ -35,6 +35,8 @@ env/
 # Generated data & model artifacts
 *.parquet
 *.pkl
+backend/data/demand.parquet
+backend/ml/forecaster_gw.pkl
 
 # Test results
 frontend/test-results/

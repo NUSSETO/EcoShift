@@ -33,8 +33,8 @@ if [ -z "$PY" ]; then
 fi
 
 cd backend
-if [ ! -f data/historical_data.parquet ]; then "$PY" data/data_ingest.py; fi
-if [ ! -f ml/forecaster.pkl ]; then "$PY" ml/train_model.py; fi
+if [ ! -f data/demand.parquet ]; then "$PY" data/data_ingest.py; fi
+if [ ! -f ml/forecaster_gw.pkl ]; then "$PY" ml/train_model.py; fi
 
 # Open the browser once the server answers, unless another page shows it (NO_OPEN=1)
 [ -n "${NO_OPEN:-}" ] || (

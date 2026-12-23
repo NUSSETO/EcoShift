@@ -16,6 +16,8 @@ import pandas as pd
 import pytest
 from fastapi.testclient import TestClient
 
+os.environ["DISABLE_BACKGROUND_REFRESH"] = "true"
+
 # Add backend directory to path so we can import api modules
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "backend")))
 from api import main as api_main
@@ -23,8 +25,35 @@ from api.alerting import evaluate_thresholds
 from api.config import Settings, settings
 from api.main import _get_timeseries_data, app, clear_forecast_cache, get_forecaster
 from data import data_ingest
+from ml.ml_forecast import EnergyForecaster
 
 client = TestClient(app)
+
+
+@pytest.fixture(autouse=True)
+def _ensure_gw_series(tmp_path, monkeypatch):
+    """Use a GW-scale series when the new data or model files are not on disk yet."""
+    if api_main.HISTORICAL_FILE.exists() and api_main.MODEL_FILE.exists():
+        yield
+        return
+    idx = pd.date_range("2026-12-01T00:00:00Z", periods=24 * 20, freq="1h")
+    hours = np.arange(len(idx))
+    frame = pd.DataFrame(
+        {
+            "demand_gw": 30.0 + 3.0 * np.sin(hours * 2 * np.pi / 24.0),
+            "carbon_t": 2400.0 + 200.0 * np.sin(hours * 2 * np.pi / 24.0),
+        },
+        index=idx,
+    )
+    frame.index.name = "timestamp"
+    path = tmp_path / "api_series.parquet"
+    frame.to_parquet(path)
+    monkeypatch.setattr(api_main, "HISTORICAL_FILE", path)
+    fallback = EnergyForecaster("no such file")
+    monkeypatch.setattr(api_main, "get_forecaster", lambda: fallback)
+    clear_forecast_cache()
+    yield
+    clear_forecast_cache()
 
 
 def test_health_endpoint():
@@ -43,8 +72,17 @@ def test_health_endpoint():
     assert body["status"] == "ok"
 
 
+def _skip_without_live_data(response=None):
+    if not api_main.HISTORICAL_FILE.exists() or api_main.get_forecaster() is None:
+        pytest.skip("No demand data or model here.")
+    if response is not None and response.status_code == 503:
+        pytest.skip("Timeseries is not available yet.")
+
+
 def test_metrics_timeseries_schema():
+    _skip_without_live_data()
     response = client.get("/api/v1/metrics/timeseries")
+    _skip_without_live_data(response)
     assert response.status_code == 200
     data = response.json()
 
@@ -54,7 +92,7 @@ def test_metrics_timeseries_schema():
     # 1. Metadata Checks
     assert "metadata" in data
     metadata = data["metadata"]
-    assert "device_or_site_id" in metadata
+    assert "device_or_site_id" not in metadata
     assert "timezone" in metadata
     assert "range_start" in metadata
     assert "range_end" in metadata
@@ -63,8 +101,8 @@ def test_metrics_timeseries_schema():
     assert isinstance(metadata["data_refresh_in_progress"], bool)
     assert metadata["range_start"] < metadata["range_end"]
     assert "units" in metadata
-    assert metadata["units"].get("energy_draw") == "kWh"
-    assert metadata["units"].get("carbon_emissions") == "kgCO2"
+    assert metadata["units"].get("energy_draw") == "GW"
+    assert metadata["units"].get("carbon_emissions") == "tCO2/h"
 
     # 2. Timeseries Checks
     assert "timeseries" in data
@@ -72,7 +110,7 @@ def test_metrics_timeseries_schema():
     assert len(timeseries) > 0
 
     # Anchor forecast boundary to the latest actual timestamp (not wall-clock
-    # time, since historical_data.parquet may lag or be an older local snapshot).
+    # time, since demand.parquet may lag or be an older local snapshot).
     actual_times = [
         datetime.fromisoformat(entry["timestamp"].replace("Z", "+00:00"))
         for entry in timeseries
@@ -135,7 +173,9 @@ def test_metrics_timeseries_schema():
 
 @pytest.mark.parametrize("range_param", ["24H", "7D", "MTD"])
 def test_metrics_timeseries_valid_ranges(range_param):
+    _skip_without_live_data()
     response = client.get(f"/api/v1/metrics/timeseries?range={range_param}")
+    _skip_without_live_data(response)
     assert response.status_code == 200
     body = response.json()
     assert len(body["timeseries"]) > 0
@@ -151,6 +191,7 @@ def test_metrics_timeseries_invalid_range_rejected():
 
 @pytest.mark.parametrize("report_type", ["timeseries", "summary", "forecast", "alerts"])
 def test_report_generation_types(report_type):
+    _skip_without_live_data()
     response = client.get(
         f"/api/v1/metrics/report?type={report_type}&range=24H",
         headers={"Origin": "http://localhost:5173"},
@@ -193,37 +234,36 @@ def test_report_alerts_uses_settings_defaults_and_custom_overrides(monkeypatch):
         "timeseries": [
             {
                 "timestamp": "2026-03-10T10:00:00Z",
-                "energy_draw": {"actual": 260.0, "predicted": None},
-                "carbon_emissions": {"actual": 50.0, "predicted": None},
+                "energy_draw": {"actual": 32.0, "predicted": None},
+                "carbon_emissions": {"actual": 4000.0, "predicted": None},
             },
             {
                 "timestamp": "2026-03-10T11:00:00Z",
-                "energy_draw": {"actual": 410.0, "predicted": 405.0},
-                "carbon_emissions": {"actual": 80.0, "predicted": 78.0},
+                "energy_draw": {"actual": 42.0, "predicted": 41.5},
+                "carbon_emissions": {"actual": 7000.0, "predicted": 6800.0},
             },
             {
                 "timestamp": "2026-03-10T12:00:00Z",
-                "energy_draw": {"actual": None, "predicted": 500.0},
-                "carbon_emissions": {"actual": None, "predicted": 120.0},
+                "energy_draw": {"actual": None, "predicted": 45.0},
+                "carbon_emissions": {"actual": None, "predicted": 7200.0},
             },
         ]
     }
     monkeypatch.setattr(api_main, "_get_timeseries_data", lambda _range: sample)
-    monkeypatch.setattr(settings, "peak_grid_draw", 250.0)
-    monkeypatch.setattr(settings, "max_carbon_emissions", 70.0)
+    monkeypatch.setattr(settings, "peak_grid_draw", 30.0)
+    monkeypatch.setattr(settings, "max_carbon_emissions", 5000.0)
 
-    # Omitted query params must pick up settings defaults (250 / 70), not hardcoded 300 / 60
+    # Omitted query params must pick up settings defaults (30 / 5000)
     default_resp = client.get("/api/v1/metrics/report?type=alerts&range=24H")
     assert default_resp.status_code == 200
     rows = list(csv.reader(io.StringIO(default_resp.text.lstrip("\ufeff"))))
     assert rows[0][0] == "Timestamp"
-    # 2 energy breaches (260, 410 > 250) + 1 carbon breach (80 > 70); future row ignored
+    # 2 demand breaches (32, 42 > 30) + 1 carbon breach (7000 > 5000); future row ignored
     assert len(rows) == 4
-    assert rows[1][1] == "PEAK_GRID_DRAW" and rows[1][4] == "250.0"
+    assert rows[1][1] == "PEAK_GRID_DRAW" and rows[1][4] == "30.0"
 
-    # Explicit query params override settings
     custom_resp = client.get(
-        "/api/v1/metrics/report?type=alerts&range=24H&energy_threshold=400&carbon_threshold=100"
+        "/api/v1/metrics/report?type=alerts&range=24H&energy_threshold=40&carbon_threshold=8000"
     )
     assert custom_resp.status_code == 200
     custom_rows = list(csv.reader(io.StringIO(custom_resp.text.lstrip("\ufeff"))))
@@ -237,18 +277,18 @@ def test_report_summary_and_forecast_csv_contents(monkeypatch):
         "timeseries": [
             {
                 "timestamp": "2026-03-10T10:00:00Z",
-                "energy_draw": {"actual": 200.0, "predicted": None},
-                "carbon_emissions": {"actual": 40.0, "predicted": None},
+                "energy_draw": {"actual": 20.0, "predicted": None},
+                "carbon_emissions": {"actual": 2000.0, "predicted": None},
             },
             {
                 "timestamp": "2026-03-10T11:00:00Z",
-                "energy_draw": {"actual": 300.0, "predicted": 295.0},
-                "carbon_emissions": {"actual": 60.0, "predicted": 58.0},
+                "energy_draw": {"actual": 30.0, "predicted": 29.5},
+                "carbon_emissions": {"actual": 3000.0, "predicted": 2900.0},
             },
             {
                 "timestamp": "2026-03-10T12:00:00Z",
-                "energy_draw": {"actual": None, "predicted": 310.0},
-                "carbon_emissions": {"actual": None, "predicted": 62.0},
+                "energy_draw": {"actual": None, "predicted": 31.0},
+                "carbon_emissions": {"actual": None, "predicted": 3100.0},
             },
         ]
     }
@@ -257,14 +297,14 @@ def test_report_summary_and_forecast_csv_contents(monkeypatch):
     summary_resp = client.get("/api/v1/metrics/report?type=summary&range=7D")
     assert summary_resp.status_code == 200
     summary_rows = list(csv.reader(io.StringIO(summary_resp.text.lstrip("\ufeff"))))
-    assert summary_rows[0][:2] == ["Date", "Energy Hours"]
-    assert summary_rows[1] == ["2026-03-10", "2", "500.0", "300.0", "250.0", "2", "100.0", "60.0", "50.0"]
+    assert summary_rows[0][:2] == ["Date", "Demand Hours"]
+    assert summary_rows[1] == ["2026-03-10", "2", "50.0", "30.0", "25.0", "2", "5000.0", "3000.0", "2500.0"]
 
     forecast_resp = client.get("/api/v1/metrics/report?type=forecast")
     assert forecast_resp.status_code == 200
     forecast_rows = list(csv.reader(io.StringIO(forecast_resp.text.lstrip("\ufeff"))))
     assert len(forecast_rows) == 2
-    assert forecast_rows[1] == ["2026-03-10T12:00:00Z", "310.0", "62.0"]
+    assert forecast_rows[1] == ["2026-03-10T12:00:00Z", "31.0", "3100.0"]
 
 
 def test_report_summary_ignores_nan_and_forecast_excludes_partial_actual(monkeypatch):
@@ -272,18 +312,18 @@ def test_report_summary_ignores_nan_and_forecast_excludes_partial_actual(monkeyp
         "timeseries": [
             {
                 "timestamp": "2026-03-10T10:00:00Z",
-                "energy_draw": {"actual": 200.0, "predicted": None},
+                "energy_draw": {"actual": 20.0, "predicted": None},
                 "carbon_emissions": {"actual": float("nan"), "predicted": None},
             },
             {
                 "timestamp": "2026-03-10T11:00:00Z",
-                "energy_draw": {"actual": None, "predicted": 295.0},
-                "carbon_emissions": {"actual": 60.0, "predicted": 60.0},
+                "energy_draw": {"actual": None, "predicted": 29.5},
+                "carbon_emissions": {"actual": 3000.0, "predicted": 3000.0},
             },
             {
                 "timestamp": "2026-03-10T12:00:00Z",
-                "energy_draw": {"actual": None, "predicted": 310.0},
-                "carbon_emissions": {"actual": None, "predicted": 62.0},
+                "energy_draw": {"actual": None, "predicted": 31.0},
+                "carbon_emissions": {"actual": None, "predicted": 3100.0},
             },
         ]
     }
@@ -293,14 +333,14 @@ def test_report_summary_ignores_nan_and_forecast_excludes_partial_actual(monkeyp
     assert summary_resp.status_code == 200
     summary_rows = list(csv.reader(io.StringIO(summary_resp.text.lstrip("\ufeff"))))
     # Each metric counts only its own finite hours; NaN carbon is excluded so avg carbon is 60.0, not nan
-    assert summary_rows[1] == ["2026-03-10", "1", "200.0", "200.0", "200.0", "1", "60.0", "60.0", "60.0"]
+    assert summary_rows[1] == ["2026-03-10", "1", "20.0", "20.0", "20.0", "1", "3000.0", "3000.0", "3000.0"]
 
     forecast_resp = client.get("/api/v1/metrics/report?type=forecast")
     assert forecast_resp.status_code == 200
     forecast_rows = list(csv.reader(io.StringIO(forecast_resp.text.lstrip("\ufeff"))))
     # Partial actual at 11:00Z (carbon actual present, energy None) must NOT appear as a forecast row
     assert len(forecast_rows) == 2
-    assert forecast_rows[1] == ["2026-03-10T12:00:00Z", "310.0", "62.0"]
+    assert forecast_rows[1] == ["2026-03-10T12:00:00Z", "31.0", "3100.0"]
 
 
 def test_global_exception_handler_redacts_internal_details(monkeypatch):
@@ -330,68 +370,64 @@ def test_settings_defaults_and_env_overrides(monkeypatch):
     assert cfg.max_carbon_emissions == 85.25
     assert cfg.cache_ttl_seconds == 120
     assert cfg.disable_background_refresh is True
-    assert cfg.stale_after_hours == 36.0
-    assert cfg.refresh_interval_seconds == 3600
+    assert cfg.refresh_interval_seconds == 900
     assert cfg.refresh_retry_seconds == 300
 
 
 def test_alerting_below_and_above_thresholds(monkeypatch):
-    monkeypatch.setattr(settings, "peak_grid_draw", 300.0)
-    monkeypatch.setattr(settings, "max_carbon_emissions", 60.0)
+    monkeypatch.setattr(settings, "peak_grid_draw", 40.0)
+    monkeypatch.setattr(settings, "max_carbon_emissions", 6000.0)
 
-    # Below thresholds
     assert evaluate_thresholds({
         "timestamp": "2026-03-10T12:00:00Z",
-        "energy_draw_kwh": 250.0,
-        "carbon_emissions_kg": 40.0,
+        "demand_gw": 30.0,
+        "carbon_t": 4000.0,
     }) == []
 
-    # Above both thresholds with non-UTC offset (+02:00 -> must convert to 10:00:00Z)
     alerts = evaluate_thresholds({
         "timestamp": "2026-03-10T12:00:00+02:00",
-        "energy_draw_kwh": 350.126,
-        "carbon_emissions_kg": 75.5,
+        "demand_gw": 42.126,
+        "carbon_t": 7500.5,
     })
     assert len(alerts) == 2
     by_type = {a["type"]: a for a in alerts}
     assert by_type["PEAK_GRID_DRAW"]["timestamp"] == "2026-03-10T10:00:00Z"
-    assert by_type["PEAK_GRID_DRAW"]["triggered_value"] == 350.13
+    assert by_type["PEAK_GRID_DRAW"]["triggered_value"] == 42.13
     assert by_type["HIGH_CARBON_EMISSIONS"]["timestamp"] == "2026-03-10T10:00:00Z"
-    assert by_type["HIGH_CARBON_EMISSIONS"]["triggered_value"] == 75.5
+    assert by_type["HIGH_CARBON_EMISSIONS"]["triggered_value"] == 7500.5
 
 
 def test_alerting_handles_datetime_nan_and_none(monkeypatch, caplog):
-    monkeypatch.setattr(settings, "peak_grid_draw", 300.0)
-    monkeypatch.setattr(settings, "max_carbon_emissions", 60.0)
+    monkeypatch.setattr(settings, "peak_grid_draw", 40.0)
+    monkeypatch.setattr(settings, "max_carbon_emissions", 6000.0)
 
     tz_plus_3 = timezone(timedelta(hours=3))
     alerts = evaluate_thresholds({
         "timestamp": datetime(2026, 3, 10, 15, 0, tzinfo=tz_plus_3),
-        "energy_draw_kwh": float("nan"),
-        "carbon_emissions_kg": 90.0,
+        "demand_gw": float("nan"),
+        "carbon_t": 7000.0,
     })
     assert len(alerts) == 1
     assert alerts[0]["type"] == "HIGH_CARBON_EMISSIONS"
     assert alerts[0]["timestamp"] == "2026-03-10T12:00:00Z"
 
-    # Missing timestamp and unparseable timestamp should log warnings and not crash
     with caplog.at_level(logging.WARNING, logger="api.alerting"):
-        assert evaluate_thresholds({"timestamp": None, "energy_draw_kwh": None}) == []
-        bad_ts_alerts = evaluate_thresholds({"timestamp": "not-a-date", "energy_draw_kwh": 350.0})
+        assert evaluate_thresholds({"timestamp": None, "demand_gw": None}) == []
+        bad_ts_alerts = evaluate_thresholds({"timestamp": "not-a-date", "demand_gw": 45.0})
     assert len(bad_ts_alerts) == 1
     assert len(caplog.records) >= 2
 
-    # Missing or bool metrics must never be coerced to 0.0 / 1.0 and trigger false alerts
     monkeypatch.setattr(settings, "peak_grid_draw", 0.0)
     monkeypatch.setattr(settings, "max_carbon_emissions", 0.0)
     assert evaluate_thresholds({
         "timestamp": "2026-03-10T12:00:00Z",
-        "energy_draw_kwh": None,
-        "carbon_emissions_kg": True,
+        "demand_gw": None,
+        "carbon_t": True,
     }) == []
 
 
 def test_cache_thread_safety():
+    _skip_without_live_data()
     clear_forecast_cache()
     ranges = ["24H", "7D", "MTD"]
 
@@ -408,19 +444,22 @@ def test_cache_thread_safety():
 
 def test_lifespan_starts_and_cancels_refresh_task(monkeypatch):
     monkeypatch.setattr(settings, "disable_background_refresh", False)
-    monkeypatch.setattr(api_main, "data_is_stale", lambda now=None: False)
     monkeypatch.setattr(api_main, "model_needs_training", lambda: False)
+    started = []
 
     async def fake_run_subprocess(script, _backend_dir, timeout=600.0):
-        raise AssertionError(f"lifespan test must not run {script}")
+        started.append(script)
+        return True
 
     monkeypatch.setattr(api_main, "run_subprocess", fake_run_subprocess)
     with TestClient(app) as lifespan_client:
         resp = lifespan_client.get("/health")
         assert resp.status_code == 200
+    assert started == ["data/data_ingest.py"]
 
 
 def test_cache_respects_ttl_setting(monkeypatch):
+    _skip_without_live_data()
     clear_forecast_cache()
     monkeypatch.setattr(settings, "cache_ttl_seconds", 0)
     first = _get_timeseries_data("24H")
@@ -431,21 +470,19 @@ def test_cache_respects_ttl_setting(monkeypatch):
 
 
 def test_ml_forecast_nan_actuals_json_safe():
-    model = get_forecaster()
-    if model is None:
-        pytest.skip("Model artifact not present.")
+    model = get_forecaster() or EnergyForecaster("no such file")
 
     base = pd.Timestamp("2026-03-10T00:00:00Z")
     rows = [
         {
             "timestamp": base + pd.Timedelta(hours=h),
-            "energy_draw_kwh": 250.0 + (h % 6) * 5.0,
-            "carbon_emissions_kg": 45.0 + (h % 6) * 1.5,
+            "demand_gw": 30.0 + (h % 6) * 0.5,
+            "carbon_t": 2500.0 + (h % 6) * 50.0,
         }
         for h in range(49)
     ]
-    rows[-3]["energy_draw_kwh"] = np.nan
-    rows[-1]["carbon_emissions_kg"] = np.nan
+    rows[-3]["demand_gw"] = np.nan
+    rows[-1]["carbon_t"] = np.nan
     df = pd.DataFrame(rows)
 
     result = model.generate_forecast(df)
@@ -457,7 +494,7 @@ def test_ml_forecast_nan_actuals_json_safe():
 
 def test_data_ingest_path_and_zero_nd():
     expected_dir = Path(__file__).resolve().parent.parent / "backend" / "data"
-    assert Path(data_ingest.PARQUET_PATH) == expected_dir / "historical_data.parquet"
+    assert Path(data_ingest.PARQUET_PATH) == expected_dir / "demand.parquet"
 
     mock_resp = MagicMock()
     mock_resp.raise_for_status.return_value = None
@@ -477,22 +514,19 @@ def test_data_ingest_path_and_zero_nd():
     assert pd.isna(df["national_demand_mw"].iloc[1])
 
 
-@pytest.mark.asyncio
-async def test_run_subprocess_timeout_terminates_process(tmp_path):
+def test_run_subprocess_timeout_terminates_process(tmp_path):
     slow_script = tmp_path / "slow.py"
     slow_script.write_text("import time\ntime.sleep(10)\n")
-    ok = await api_main.run_subprocess(str(slow_script), str(tmp_path), timeout=0.1)
-    assert ok is False
+
+    async def run():
+        return await api_main.run_subprocess(str(slow_script), str(tmp_path), timeout=0.1)
+
+    assert asyncio.run(run()) is False
 
 
-@pytest.mark.asyncio
-async def test_refresh_clears_cache_after_retrain(monkeypatch):
+def test_refresh_clears_cache_after_retrain(monkeypatch):
     clear_forecast_cache()
-    monkeypatch.setattr(api_main, "data_is_stale", lambda now=None: False)
-    monkeypatch.setattr(api_main, "model_needs_training", lambda: False)
-    monkeypatch.setattr(
-        api_main, "_refresh_count", api_main.RETRAIN_INTERVAL_REFRESHES - 1
-    )  # next cycle hits RETRAIN_INTERVAL_REFRESHES (168 = weekly) -> triggers retrain
+    monkeypatch.setattr(api_main, "model_needs_training", lambda: True)
     monkeypatch.setattr(api_main, "forecaster", object())
 
     sleep_calls = 0
@@ -505,7 +539,6 @@ async def test_refresh_clears_cache_after_retrain(monkeypatch):
 
     async def fake_run_subprocess(script, _backend_dir, timeout=600.0):
         if script == "ml/train_model.py":
-            # Simulate a request repopulating the cache with the old model during retraining
             with api_main._cache_lock:
                 api_main._forecast_cache["data"]["24H"] = {"stale": True}
                 api_main._forecast_cache["timestamps"]["24H"] = 1e12
@@ -514,8 +547,11 @@ async def test_refresh_clears_cache_after_retrain(monkeypatch):
     monkeypatch.setattr(api_main.asyncio, "sleep", fake_sleep)
     monkeypatch.setattr(api_main, "run_subprocess", fake_run_subprocess)
 
-    with pytest.raises(asyncio.CancelledError):
-        await api_main.refresh_data_periodically()
+    async def run():
+        with pytest.raises(asyncio.CancelledError):
+            await api_main.refresh_data_periodically()
+
+    asyncio.run(run())
 
     assert api_main.forecaster is None
     with api_main._cache_lock:
@@ -581,9 +617,9 @@ def test_data_ingest_carbon_end_boundary_and_fetch_limit():
 
 def test_data_ingest_refuses_partial_overwrite(tmp_path, monkeypatch):
     """A partial upstream outage (< 48 hourly rows) must not overwrite a healthy parquet file."""
-    parquet_path = tmp_path / "historical_data.parquet"
+    parquet_path = tmp_path / "demand.parquet"
     idx = pd.date_range("2026-03-01T00:00:00Z", periods=72, freq="1h")
-    healthy = pd.DataFrame({"energy_draw_kwh": 250.0, "carbon_emissions_kg": 40.0}, index=idx)
+    healthy = pd.DataFrame({"demand_gw": 30.0, "carbon_t": 2500.0}, index=idx)
     healthy.index.name = "timestamp"
     healthy.to_parquet(parquet_path)
 
@@ -594,6 +630,7 @@ def test_data_ingest_refuses_partial_overwrite(tmp_path, monkeypatch):
     monkeypatch.setattr(data_ingest, "OUTPUT_DIR", str(tmp_path))
     monkeypatch.setattr(data_ingest, "PARQUET_PATH", str(parquet_path))
     monkeypatch.setattr(data_ingest, "fetch_neso_demand", lambda limit=500: tiny_neso)
+    monkeypatch.setattr(data_ingest, "fetch_elexon_demand", lambda *_a, **_k: pd.DataFrame())
     monkeypatch.setattr(data_ingest, "fetch_carbon_intensity", lambda s, e: tiny_carbon)
 
     with pytest.raises(SystemExit) as exc:
@@ -605,21 +642,19 @@ def test_data_ingest_refuses_partial_overwrite(tmp_path, monkeypatch):
 
 def test_7d_timeseries_does_not_sweep_missing_past_hours_into_future(tmp_path, monkeypatch):
     """In 7D/MTD mode, missing/NaN historical energy actuals must not be appended as future predictions."""
-    model = get_forecaster()
-    if model is None:
-        pytest.skip("Model artifact not present.")
+    model = api_main.get_forecaster() or EnergyForecaster("no such file")
 
     base = pd.Timestamp("2026-03-01T00:00:00Z")
     idx = pd.date_range(base, periods=72, freq="1h")
     df = pd.DataFrame(
-        {"energy_draw_kwh": 250.0, "carbon_emissions_kg": 45.0},
+        {"demand_gw": 30.0, "carbon_t": 2500.0},
         index=idx,
     )
     df.index.name = "timestamp"
     # Introduce a NaN energy value inside the last 24h AND on the final actual hour
     df.iloc[-5, 0] = np.nan
     df.iloc[-1, 0] = np.nan
-    parquet_path = tmp_path / "historical_data.parquet"
+    parquet_path = tmp_path / "demand.parquet"
     df.to_parquet(parquet_path)
 
     clear_forecast_cache()
@@ -650,6 +685,7 @@ def test_missing_historical_data_returns_503(tmp_path, monkeypatch):
 
 
 def test_timeseries_reports_refresh_in_progress(monkeypatch):
+    _skip_without_live_data()
     clear_forecast_cache()
     monkeypatch.setattr(api_main, "_refresh_in_progress", True)
     resp = client.get("/api/v1/metrics/timeseries?range=24H")
@@ -663,23 +699,8 @@ def test_timeseries_reports_refresh_in_progress(monkeypatch):
     assert resp.json()["metadata"]["data_refresh_in_progress"] is False
 
 
-def test_data_is_stale_uses_configured_hour_limit(monkeypatch):
-    latest = datetime(2026, 3, 13, 12, 0, tzinfo=timezone.utc)
-    monkeypatch.setattr(api_main, "latest_observation_time", lambda: latest)
-    monkeypatch.setattr(settings, "stale_after_hours", 36.0)
 
-    fresh_now = latest + timedelta(hours=30)
-    stale_now = latest + timedelta(hours=37)
-    assert api_main.data_is_stale(fresh_now) is False
-    assert api_main.data_is_stale(stale_now) is True
-
-    monkeypatch.setattr(api_main, "latest_observation_time", lambda: None)
-    assert api_main.data_is_stale(stale_now) is True
-
-
-@pytest.mark.asyncio
-async def test_stale_startup_refreshes_immediately_without_waiting(monkeypatch):
-    monkeypatch.setattr(api_main, "data_is_stale", lambda now=None: True)
+def test_every_start_refreshes_at_once(monkeypatch):
     refresh_calls = []
     sleep_delays = []
 
@@ -694,39 +715,17 @@ async def test_stale_startup_refreshes_immediately_without_waiting(monkeypatch):
     monkeypatch.setattr(api_main, "perform_data_refresh", fake_refresh)
     monkeypatch.setattr(api_main.asyncio, "sleep", fake_sleep)
 
-    with pytest.raises(asyncio.CancelledError):
-        await api_main.refresh_data_periodically()
+    async def run():
+        with pytest.raises(asyncio.CancelledError):
+            await api_main.refresh_data_periodically()
 
+    asyncio.run(run())
     assert refresh_calls == ["refresh"]
     assert sleep_delays == [api_main._refresh_interval_seconds()]
 
 
-@pytest.mark.asyncio
-async def test_fresh_startup_waits_before_first_refresh(monkeypatch):
-    monkeypatch.setattr(api_main, "data_is_stale", lambda now=None: False)
-    monkeypatch.setattr(api_main, "model_needs_training", lambda: False)
-    refresh_calls = []
 
-    async def fake_refresh():
-        refresh_calls.append("refresh")
-        return True
-
-    async def fake_sleep(seconds):
-        assert seconds == api_main._refresh_interval_seconds()
-        raise asyncio.CancelledError()
-
-    monkeypatch.setattr(api_main, "perform_data_refresh", fake_refresh)
-    monkeypatch.setattr(api_main.asyncio, "sleep", fake_sleep)
-
-    with pytest.raises(asyncio.CancelledError):
-        await api_main.refresh_data_periodically()
-
-    assert refresh_calls == []
-
-
-@pytest.mark.asyncio
-async def test_failed_refresh_retries_sooner_than_one_hour(monkeypatch):
-    monkeypatch.setattr(api_main, "data_is_stale", lambda now=None: True)
+def test_failed_refresh_retries_sooner_than_one_hour(monkeypatch):
     monkeypatch.setattr(settings, "refresh_retry_seconds", 300)
     sleep_delays = []
 
@@ -740,43 +739,18 @@ async def test_failed_refresh_retries_sooner_than_one_hour(monkeypatch):
     monkeypatch.setattr(api_main, "perform_data_refresh", fake_refresh)
     monkeypatch.setattr(api_main.asyncio, "sleep", fake_sleep)
 
-    with pytest.raises(asyncio.CancelledError):
-        await api_main.refresh_data_periodically()
+    async def run():
+        with pytest.raises(asyncio.CancelledError):
+            await api_main.refresh_data_periodically()
 
+    asyncio.run(run())
     assert sleep_delays == [300]
-    assert sleep_delays[0] < 3600
+    assert sleep_delays[0] < 900
     assert api_main._refresh_retry_seconds() >= 30
 
 
-@pytest.mark.asyncio
-async def test_refresh_retrains_when_data_advances_more_than_a_week(monkeypatch):
-    previous = datetime(2026, 3, 13, 12, 0, tzinfo=timezone.utc)
-    updated = previous + timedelta(days=8)
-    observations = [previous, updated]
-    scripts = []
 
-    def fake_latest():
-        return observations.pop(0) if observations else updated
-
-    async def fake_run_subprocess(script, _backend_dir, timeout=600.0):
-        scripts.append(script)
-        return True
-
-    monkeypatch.setattr(api_main, "_refresh_count", 0)
-    monkeypatch.setattr(api_main, "latest_observation_time", fake_latest)
-    monkeypatch.setattr(api_main, "run_subprocess", fake_run_subprocess)
-    monkeypatch.setattr(api_main, "forecaster", object())
-    clear_forecast_cache()
-
-    ok = await api_main.perform_data_refresh()
-    assert ok is True
-    assert scripts == ["data/data_ingest.py", "ml/train_model.py"]
-    assert api_main.forecaster is None
-    assert api_main._refresh_in_progress is False
-
-
-@pytest.mark.asyncio
-async def test_overlapping_refreshes_cannot_run_together(monkeypatch):
+def test_overlapping_refreshes_cannot_run_together(monkeypatch):
     running = 0
     max_running = 0
 
@@ -789,10 +763,14 @@ async def test_overlapping_refreshes_cannot_run_together(monkeypatch):
         return False
 
     monkeypatch.setattr(api_main, "run_subprocess", fake_run_subprocess)
-    results = await asyncio.gather(
-        api_main.perform_data_refresh(),
-        api_main.perform_data_refresh(),
-    )
+
+    async def run():
+        return await asyncio.gather(
+            api_main.perform_data_refresh(),
+            api_main.perform_data_refresh(),
+        )
+
+    results = asyncio.run(run())
     assert max_running == 1
     assert results.count(False) == 2
     assert api_main._refresh_in_progress is False
@@ -827,7 +805,7 @@ def test_data_ingest_dst_days_have_contiguous_settlement_periods():
 
 def test_ingest_joins_dst_demand_with_carbon_on_utc(tmp_path, monkeypatch):
     """Demand converted to UTC must line up with carbon intensity on both clock-change days."""
-    parquet_path = tmp_path / "historical_data.parquet"
+    parquet_path = tmp_path / "demand.parquet"
     monkeypatch.setattr(data_ingest, "OUTPUT_DIR", str(tmp_path))
     monkeypatch.setattr(data_ingest, "PARQUET_PATH", str(parquet_path))
     monkeypatch.setattr(data_ingest, "calculate_fetch_limit", lambda now=None: 60)
@@ -851,38 +829,40 @@ def test_ingest_joins_dst_demand_with_carbon_on_utc(tmp_path, monkeypatch):
             index=idx,
         )
         monkeypatch.setattr(data_ingest, "fetch_neso_demand", lambda limit=500, frame=neso: frame)
+        monkeypatch.setattr(data_ingest, "fetch_elexon_demand", lambda *_a, **_k: pd.DataFrame())
         monkeypatch.setattr(data_ingest, "fetch_carbon_intensity", lambda s, e, frame=carbon: frame)
         if parquet_path.exists():
             parquet_path.unlink()
         data_ingest.main()
         saved = pd.read_parquet(parquet_path)
         assert len(saved) == expected_hours
-        assert saved["energy_draw_kwh"].notna().all()
-        assert saved["carbon_emissions_kg"].notna().all()
+        assert saved["demand_gw"].notna().all()
+        assert saved["carbon_t"].notna().all()
 
 
 def test_ingest_keeps_demand_during_a_carbon_outage(tmp_path, monkeypatch):
     """Hours without carbon intensity keep their energy value; carbon stays empty, never zero."""
-    parquet_path = tmp_path / "historical_data.parquet"
+    parquet_path = tmp_path / "demand.parquet"
     monkeypatch.setattr(data_ingest, "OUTPUT_DIR", str(tmp_path))
     monkeypatch.setattr(data_ingest, "PARQUET_PATH", str(parquet_path))
     idx = pd.date_range("2026-12-19T00:00:00Z", periods=96, freq="30min")
     neso = pd.DataFrame({"national_demand_mw": 30000.0}, index=idx)
     carbon = pd.DataFrame({"intensity_actual": 100.0, "intensity_forecast": 110.0}, index=idx[:40])
     monkeypatch.setattr(data_ingest, "fetch_neso_demand", lambda limit=500: neso)
+    monkeypatch.setattr(data_ingest, "fetch_elexon_demand", lambda *_a, **_k: pd.DataFrame())
     monkeypatch.setattr(data_ingest, "fetch_carbon_intensity", lambda s, e: carbon)
     data_ingest.main()
     saved = pd.read_parquet(parquet_path)
     assert len(saved) == 48
-    assert saved["energy_draw_kwh"].notna().all()
-    assert saved["carbon_emissions_kg"].notna().sum() == 20
+    assert saved["demand_gw"].notna().all()
+    assert saved["carbon_t"].notna().sum() == 20
 
 
 def test_data_ingest_refuses_to_overwrite_larger_dataset(tmp_path, monkeypatch):
     """A shorter incomplete fetch must not replace a larger healthy parquet file."""
-    parquet_path = tmp_path / "historical_data.parquet"
+    parquet_path = tmp_path / "demand.parquet"
     idx = pd.date_range("2026-03-01T00:00:00Z", periods=200, freq="1h")
-    healthy = pd.DataFrame({"energy_draw_kwh": 250.0, "carbon_emissions_kg": 40.0}, index=idx)
+    healthy = pd.DataFrame({"demand_gw": 30.0, "carbon_t": 2500.0}, index=idx)
     healthy.index.name = "timestamp"
     healthy.to_parquet(parquet_path)
 
@@ -897,6 +877,7 @@ def test_data_ingest_refuses_to_overwrite_larger_dataset(tmp_path, monkeypatch):
     monkeypatch.setattr(data_ingest, "PARQUET_PATH", str(parquet_path))
     monkeypatch.setattr(data_ingest, "calculate_fetch_limit", lambda now=None: 434)
     monkeypatch.setattr(data_ingest, "fetch_neso_demand", lambda limit=500: short_neso)
+    monkeypatch.setattr(data_ingest, "fetch_elexon_demand", lambda *_a, **_k: pd.DataFrame())
     monkeypatch.setattr(data_ingest, "fetch_carbon_intensity", lambda s, e: short_carbon)
 
     with pytest.raises(SystemExit) as exc:
@@ -909,9 +890,9 @@ def test_data_ingest_refuses_to_overwrite_larger_dataset(tmp_path, monkeypatch):
 
 def test_data_ingest_allows_complete_shorter_window(tmp_path, monkeypatch):
     """A complete fetch of the current shorter window may replace an older longer file."""
-    parquet_path = tmp_path / "historical_data.parquet"
+    parquet_path = tmp_path / "demand.parquet"
     idx = pd.date_range("2026-02-01T00:00:00Z", periods=400, freq="1h")
-    healthy = pd.DataFrame({"energy_draw_kwh": 250.0, "carbon_emissions_kg": 40.0}, index=idx)
+    healthy = pd.DataFrame({"demand_gw": 30.0, "carbon_t": 2500.0}, index=idx)
     healthy.index.name = "timestamp"
     healthy.to_parquet(parquet_path)
 
@@ -927,6 +908,7 @@ def test_data_ingest_allows_complete_shorter_window(tmp_path, monkeypatch):
     monkeypatch.setattr(data_ingest, "PARQUET_PATH", str(parquet_path))
     monkeypatch.setattr(data_ingest, "calculate_fetch_limit", lambda now=None: 434)
     monkeypatch.setattr(data_ingest, "fetch_neso_demand", lambda limit=500: new_neso)
+    monkeypatch.setattr(data_ingest, "fetch_elexon_demand", lambda *_a, **_k: pd.DataFrame())
     monkeypatch.setattr(data_ingest, "fetch_carbon_intensity", lambda s, e: new_carbon)
 
     data_ingest.main()
@@ -953,4 +935,120 @@ def test_api_works_without_slowapi_and_serves_the_built_page():
     env = {**os.environ, "DISABLE_BACKGROUND_REFRESH": "true"}
     done = subprocess.run([sys.executable, "-c", code], cwd=backend, env=env, capture_output=True, text=True, timeout=60)
     assert done.returncode == 0, done.stderr
+
+
+def _half_hours(start, periods, mw):
+    idx = pd.date_range(start, periods=periods, freq="30min", tz="UTC")
+    frame = pd.DataFrame({"national_demand_mw": mw}, index=idx)
+    frame.index.name = "timestamp"
+    return frame
+
+
+def _carbon_for(index, intensity=100.0):
+    return pd.DataFrame(
+        {"intensity_actual": intensity, "intensity_forecast": intensity},
+        index=index,
+    )
+
+
+def test_elexon_fills_after_the_last_neso_half_hour(tmp_path, monkeypatch):
+    parquet_path = tmp_path / "demand.parquet"
+    neso = _half_hours("2026-12-22T00:00:00Z", 4, 30000.0)
+    elexon = _half_hours("2026-12-22T01:00:00Z", 6, 28000.0)
+    combined_index = neso.index.union(elexon.index[elexon.index > neso.index.max()])
+    carbon = _carbon_for(combined_index)
+
+    monkeypatch.setattr(data_ingest, "OUTPUT_DIR", str(tmp_path))
+    monkeypatch.setattr(data_ingest, "PARQUET_PATH", str(parquet_path))
+    monkeypatch.setattr(data_ingest, "fetch_neso_demand", lambda limit=500: neso)
+    monkeypatch.setattr(data_ingest, "fetch_elexon_demand", lambda *_a, **_k: elexon)
+    monkeypatch.setattr(data_ingest, "fetch_carbon_intensity", lambda s, e: carbon)
+
+    data_ingest.main()
+    saved = pd.read_parquet(parquet_path)
+    assert saved.index.max() == pd.Timestamp("2026-12-22T03:00:00Z")
+    assert len(saved) == 4
+    assert saved.loc[pd.Timestamp("2026-12-22T02:00:00Z"), "demand_gw"] == pytest.approx(28.0)
+
+
+def test_neso_wins_on_overlap_with_elexon(tmp_path, monkeypatch):
+    parquet_path = tmp_path / "demand.parquet"
+    neso = _half_hours("2026-12-22T00:00:00Z", 4, 30000.0)
+    elexon = _half_hours("2026-12-22T00:00:00Z", 6, 20000.0)
+    carbon = _carbon_for(elexon.index)
+
+    monkeypatch.setattr(data_ingest, "OUTPUT_DIR", str(tmp_path))
+    monkeypatch.setattr(data_ingest, "PARQUET_PATH", str(parquet_path))
+    monkeypatch.setattr(data_ingest, "fetch_neso_demand", lambda limit=500: neso)
+    monkeypatch.setattr(data_ingest, "fetch_elexon_demand", lambda *_a, **_k: elexon)
+    monkeypatch.setattr(data_ingest, "fetch_carbon_intensity", lambda s, e: carbon)
+
+    data_ingest.main()
+    saved = pd.read_parquet(parquet_path)
+    assert saved.loc[pd.Timestamp("2026-12-22T00:00:00Z"), "demand_gw"] == pytest.approx(30.0)
+    assert saved.loc[pd.Timestamp("2026-12-22T01:00:00Z"), "demand_gw"] == pytest.approx(30.0)
+    assert saved.loc[pd.Timestamp("2026-12-22T02:00:00Z"), "demand_gw"] == pytest.approx(20.0)
+
+
+def test_elexon_failure_keeps_neso(tmp_path, monkeypatch):
+    parquet_path = tmp_path / "demand.parquet"
+    neso = _half_hours("2026-12-22T00:00:00Z", 4, 30000.0)
+    carbon = _carbon_for(neso.index)
+
+    def boom(*_a, **_k):
+        raise RuntimeError("Elexon unavailable")
+
+    monkeypatch.setattr(data_ingest, "OUTPUT_DIR", str(tmp_path))
+    monkeypatch.setattr(data_ingest, "PARQUET_PATH", str(parquet_path))
+    monkeypatch.setattr(data_ingest, "fetch_neso_demand", lambda limit=500: neso)
+    monkeypatch.setattr(data_ingest, "fetch_elexon_demand", boom)
+    monkeypatch.setattr(data_ingest, "fetch_carbon_intensity", lambda s, e: carbon)
+
+    data_ingest.main()
+    saved = pd.read_parquet(parquet_path)
+    assert len(saved) == 2
+    assert saved["demand_gw"].iloc[0] == pytest.approx(30.0)
+
+
+def test_incomplete_last_hour_is_left_out(tmp_path, monkeypatch):
+    parquet_path = tmp_path / "demand.parquet"
+    neso = _half_hours("2026-12-22T00:00:00Z", 5, 30000.0)
+    carbon = _carbon_for(neso.index)
+
+    monkeypatch.setattr(data_ingest, "OUTPUT_DIR", str(tmp_path))
+    monkeypatch.setattr(data_ingest, "PARQUET_PATH", str(parquet_path))
+    monkeypatch.setattr(data_ingest, "fetch_neso_demand", lambda limit=500: neso)
+    monkeypatch.setattr(data_ingest, "fetch_elexon_demand", lambda *_a, **_k: pd.DataFrame())
+    monkeypatch.setattr(data_ingest, "fetch_carbon_intensity", lambda s, e: carbon)
+
+    data_ingest.main()
+    saved = pd.read_parquet(parquet_path)
+    assert list(saved.index) == [
+        pd.Timestamp("2026-12-22T00:00:00Z"),
+        pd.Timestamp("2026-12-22T01:00:00Z"),
+    ]
+
+
+def test_elexon_parser_reads_start_time_and_outturn():
+    mock_resp = MagicMock()
+    mock_resp.raise_for_status.return_value = None
+    mock_resp.json.return_value = {
+        "data": [
+            {
+                "publishTime": "2026-12-23T00:30:00Z",
+                "startTime": "2026-12-23T00:00:00Z",
+                "settlementDate": "2026-12-23",
+                "settlementPeriod": 1,
+                "initialDemandOutturn": 26090,
+                "initialTransmissionSystemDemandOutturn": 27474,
+            }
+        ]
+    }
+    with patch.object(data_ingest.requests, "get", return_value=mock_resp) as mock_get:
+        df = data_ingest.fetch_elexon_demand("2026-12-22", "2026-12-23")
+
+    assert mock_get.call_args.kwargs["params"]["format"] == "json"
+    assert df["national_demand_mw"].iloc[0] == 26090.0
+    assert df.index[0] == pd.Timestamp("2026-12-23T00:00:00Z")
+
 

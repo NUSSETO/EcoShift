@@ -1,388 +1,320 @@
-import { useState, lazy, Suspense } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { useData } from './api/useData';
-import { useSettings, toBaseUnit } from './context/useSettings';
-import AlertPanel from './components/AlertPanel';
 import Controls from './components/Controls';
 import OverlayChart from './components/OverlayChart';
-import SettingsModal from './components/SettingsModal';
-// Secondary tabs are loaded on demand to keep the initial bundle small
-const Reports = lazy(() => import('./components/Reports'));
-const About = lazy(() => import('./components/About'));
-import SkeletonDashboard from './components/SkeletonDashboard';
-import { Loader2 } from 'lucide-react';
 import './index.css';
 
-/**
- * Root layout and state manager for the EcoShift dashboard.
- *
- * Responsibilities:
- *   - Fetches timeseries data via useData hook (auto-refreshes every 60s).
- *   - Evaluates threshold alerts **client-side** (instant reaction to Settings
- *     changes, no network round-trip). The 24H scan window is anchored to the
- *     latest actual data timestamp — not Date.now() — because NESO data lags
- *     24-28 hours behind real time.
- *   - Manages tab routing: Dashboard | Reports | About (+ Settings modal).
- *   - Renders the 3-column header grid: Logo | Alert cards | Live status.
- */
-function App() {
-  const [activeTab, setActiveTab] = useState('dashboard');
-  const [timeRange, setTimeRange] = useState('24H');
-  const [metric, setMetric] = useState('energy_draw');
-  const [isSettingsOpen, setIsSettingsOpen] = useState(false);
-  const { settings } = useSettings();
-  
-  // Pass timeRange to hook
-  const { data, dataRange, loading, isRefreshing, error, lastUpdated, retry } = useData(timeRange);
-  // True while a request is in flight but older data is still on screen
-  // (switching range, or a manual retry); the skeleton covers the no-data case
-  const isReloadingWithData = loading && data != null;
+const UK = 'Europe/London';
+const DASH = '\u2013';
 
-  // ── Alert evaluation ──────────────────────────────────────────────────────
-  // Alerts are computed entirely client-side from user-configured thresholds
-  // so they react instantly to Settings changes without a network round-trip.
-  // We evaluate the most recent 24H of available actual data.
-  // NOTE: NESO data can lag 24-28h behind real-time, so we anchor the 24H
-  // window to the LATEST actual timestamp in the dataset — not Date.now().
-  //
-  // IMPORTANT: API data is always in base units (kWh / kgCO2). When the user
-  // selects 'large' display units, thresholds in Settings are stored in MWh /
-  // Tonnes. We convert thresholds back to base units here for comparison.
-  const energyThresholdBase = toBaseUnit(settings.thresholds.energy_draw, settings.unitPreference);
-  const carbonThresholdBase = toBaseUnit(settings.thresholds.carbon_emissions, settings.unitPreference);
-  const currentThresholdBase = metric === 'energy_draw' ? energyThresholdBase : carbonThresholdBase;
+function finite(value) {
+  return typeof value === 'number' && Number.isFinite(value);
+}
 
-  let isExceeded = false;
-  const activeAlerts = [];
-  let firstActualMs = 0;
-  let latestActualMs = 0;
-  let forecastEndMs = 0;
+function ukHourMinute(iso) {
+  return new Intl.DateTimeFormat('en-GB', {
+    timeZone: UK,
+    hour: '2-digit',
+    minute: '2-digit',
+    hour12: false,
+    hourCycle: 'h23',
+  }).format(new Date(iso));
+}
 
-  if (data?.timeseries && data.timeseries.length > 0) {
-    // Find the first and most recent actual data point timestamps in the dataset
-    for (const item of data.timeseries) {
-      const t = new Date(item.timestamp).getTime();
-      if (!Number.isFinite(t)) continue;
-      const hasActual = item.energy_draw?.actual != null || item.carbon_emissions?.actual != null;
-      const hasPred = item.energy_draw?.predicted != null || item.carbon_emissions?.predicted != null;
-      if (hasActual) {
-        if (firstActualMs === 0 || t < firstActualMs) firstActualMs = t;
-        if (t > latestActualMs) latestActualMs = t;
-      }
-      if (hasPred && t > forecastEndMs) {
-        forecastEndMs = t;
-      }
-    }
+function ukDateKey(iso) {
+  return new Intl.DateTimeFormat('en-CA', {
+    timeZone: UK,
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+  }).format(new Date(iso));
+}
 
-    if (latestActualMs === 0 && data.metadata?.latest_actual) {
-      const metaLatest = new Date(data.metadata.latest_actual).getTime();
-      if (Number.isFinite(metaLatest)) latestActualMs = metaLatest;
-    }
+function formatAge(ms) {
+  const minutes = Math.max(0, Math.round(ms / 60000));
+  if (minutes < 60) return `${minutes} min ago`;
+  const hours = Math.round(minutes / 60);
+  return hours === 1 ? '1 hour ago' : `${hours} hours ago`;
+}
 
-    // 24H window anchored to the latest actual (not wall-clock time)
-    const cutoff24H = latestActualMs - 24 * 60 * 60 * 1000;
-
-    // Actuals within the last 24H of available data
-    const recent24H = latestActualMs > 0
-      ? data.timeseries.filter(item => {
-          const ts = new Date(item.timestamp).getTime();
-          return ts >= cutoff24H && ts <= latestActualMs && (
-            item.energy_draw?.actual != null ||
-            item.carbon_emissions?.actual != null
-          );
-        })
-      : [];
-
-    // Latest actual for chart-glow calculation
-    const latestActual = [...data.timeseries]
-      .reverse()
-      .find(item => item[metric]?.actual != null);
-    if (latestActual && latestActual[metric].actual > currentThresholdBase) {
-      isExceeded = true;
-    }
-
-    // Helper: format a base-unit value for the user's display preference.
-    // Use 3 decimal places in large mode (1 kWh / 1 kgCO2 precision) so small
-    // values never round to equal the threshold in alert messages.
-    const formatValue = (val) => {
-      if (settings.unitPreference === 'large') return (val / 1000).toFixed(3);
-      return Number(val).toFixed(1);
-    };
-
-    // Energy threshold — find most recent breach in last 24H
-    const energyBreach = [...recent24H]
-      .reverse()
-      .find(item => item.energy_draw?.actual != null && item.energy_draw.actual > energyThresholdBase);
-    if (energyBreach) {
-      const unit = settings.unitPreference === 'large' ? 'MWh' : 'kWh';
-      activeAlerts.push({
-        alert_id: `energy_draw_exceed_${energyBreach.timestamp}`,
-        type: 'PEAK_GRID_DRAW',
-        message: `Energy draw of ${formatValue(energyBreach.energy_draw.actual)} ${unit} exceeded the ${formatValue(energyThresholdBase)} ${unit} threshold.`,
-        timestamp: energyBreach.timestamp,
-        severity: 'CRITICAL',
-      });
-    }
-
-    // Carbon threshold — find most recent breach in last 24H
-    const carbonBreach = [...recent24H]
-      .reverse()
-      .find(item => item.carbon_emissions?.actual != null && item.carbon_emissions.actual > carbonThresholdBase);
-    if (carbonBreach) {
-      const unit = settings.unitPreference === 'large' ? 'Tonnes CO₂' : 'kgCO₂';
-      activeAlerts.push({
-        alert_id: `carbon_emissions_exceed_${carbonBreach.timestamp}`,
-        type: 'HIGH_CARBON_EMISSIONS',
-        message: `Carbon emissions of ${formatValue(carbonBreach.carbon_emissions.actual)} ${unit} exceeded the ${formatValue(carbonThresholdBase)} ${unit} threshold.`,
-        timestamp: carbonBreach.timestamp,
-        severity: 'CRITICAL',
-      });
-    }
+function latestActual(timeseries) {
+  if (!timeseries) return null;
+  for (let i = timeseries.length - 1; i >= 0; i--) {
+    const row = timeseries[i];
+    if (finite(row.energy_draw?.actual) || finite(row.carbon_emissions?.actual)) return row;
   }
+  return null;
+}
 
-  // NESO data normally lags 24-28h behind wall-clock time. Flag data as historical/stale
-  // if the latest observation is older than 36h or the 24h forecast window has already elapsed.
-  // Use lastUpdated (state updated on each poll) to keep render pure for React 19 hooks rules.
-  const referenceNowMs = lastUpdated ? lastUpdated.getTime() : 0;
-  const isForecastInPast = referenceNowMs > 0 && forecastEndMs > 0 && forecastEndMs < referenceNowMs;
-  const isStaleData = referenceNowMs > 0 && latestActualMs > 0 && (
-    (referenceNowMs - latestActualMs) > 36 * 60 * 60 * 1000 || isForecastInPast
-  );
+function findByTime(timeseries, iso) {
+  return timeseries.find((row) => row.timestamp === iso) || null;
+}
 
-  const formatTimestampShort = (ms) => {
-    const dt = new Date(ms);
-    return dt.toLocaleDateString([], { month: 'short', day: 'numeric', year: 'numeric' })
-      + ' '
-      + dt.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', timeZoneName: 'short' });
+function demandNote(nowGw, yesterdayGw) {
+  if (!finite(nowGw) || !finite(yesterdayGw)) return '';
+  const diff = nowGw - yesterdayGw;
+  if (Math.abs(diff) < 0.05) return 'same as yesterday at this hour';
+  const amount = Math.abs(diff).toFixed(1);
+  return diff > 0
+    ? `${amount} GW more than yesterday at this hour`
+    : `${amount} GW less than yesterday at this hour`;
+}
+
+function co2Band(grams) {
+  if (!finite(grams)) return '';
+  if (grams < 100) return 'low (under 100)';
+  if (grams <= 200) return 'medium (100 to 200)';
+  return 'high (over 200)';
+}
+
+function nextPeak(timeseries, latestTs) {
+  if (!timeseries || !latestTs) return null;
+  let best = null;
+  for (const row of timeseries) {
+    if (row.timestamp <= latestTs) continue;
+    const value = row.energy_draw?.predicted;
+    if (!finite(value)) continue;
+    if (!best || value > best.value) best = { value, timestamp: row.timestamp };
+  }
+  return best;
+}
+
+function peakWhen(peakTs, nowMs) {
+  const day = ukDateKey(peakTs) === ukDateKey(nowMs) ? 'today' : 'tomorrow';
+  return `forecast for ${day} ${ukHourMinute(peakTs)} UK time`;
+}
+
+// Hours up to the last reading for which the source has no value.
+function missingHours(timeseries, metric) {
+  const last = timeseries.findLastIndex((row) => finite(row[metric]?.actual));
+  return timeseries.slice(0, last).filter((row) => !finite(row[metric]?.actual)).length;
+}
+
+function dataStatus(latestTs, nowMs) {
+  if (!latestTs) return { text: '', stale: false };
+  const start = new Date(latestTs).getTime();
+  const end = start + 60 * 60 * 1000;
+  const ageMs = nowMs - end;
+  const from = ukHourMinute(latestTs);
+  const to = ukHourMinute(new Date(end).toISOString());
+  const hoursOld = ageMs / 3600000;
+  if (hoursOld > 3) {
+    const hours = Math.max(1, Math.round(hoursOld));
+    return { text: `Data is ${hours} hours old`, stale: true };
+  }
+  return {
+    text: `Data up to ${from}-${to} UK time, ${formatAge(ageMs)}`,
+    stale: false,
   };
+}
 
-  const accuracy = data?.metadata?.forecast_accuracy;
-  const metricAccuracy = metric === 'energy_draw' ? accuracy?.energy : accuracy?.carbon;
-  let forecastAccuracyLine = null;
-  if (
-    metricAccuracy
-    && Number.isFinite(metricAccuracy.mae)
-    && Number.isFinite(metricAccuracy.baseline_mae)
-  ) {
-    const isLarge = settings.unitPreference === 'large';
-    const unit = metric === 'energy_draw'
-      ? (isLarge ? 'MWh' : 'kWh')
-      : (isLarge ? 'Tonnes CO₂' : 'kgCO₂');
-    const formatMae = (value) => {
-      const shown = isLarge ? value / 1000 : value;
-      return isLarge ? shown.toFixed(3) : String(Math.round(shown));
-    };
-    const days = Number.isFinite(accuracy?.backtest_days) ? accuracy.backtest_days : null;
-    const windowText = days ? `the last ${days} days` : 'the recent backtest';
-    forecastAccuracyLine = `Typical error over ${windowText}: ${formatMae(metricAccuracy.mae)} ${unit} (same hour yesterday: ${formatMae(metricAccuracy.baseline_mae)} ${unit})`;
+function tonnes(value) {
+  return Math.round(value).toLocaleString('en-GB');
+}
+
+function accuracyLine(accuracy, metric) {
+  const block = metric === 'energy_draw' ? accuracy?.energy : accuracy?.carbon;
+  if (!block || !finite(block.mae) || !finite(block.baseline_mae)) return null;
+  const days = finite(accuracy?.backtest_days) ? accuracy.backtest_days : 14;
+  if (metric === 'energy_draw') {
+    return `On average the forecast is off by ${block.mae.toFixed(1)} GW (last ${days} days). Repeating yesterday would be off by ${block.baseline_mae.toFixed(1)} GW.`;
   }
+  return `On average the forecast is off by ${tonnes(block.mae)} tonnes per hour (last ${days} days). Repeating yesterday would be off by ${tonnes(block.baseline_mae)}.`;
+}
 
-  // Before the first response there is nothing live to claim yet
-  const statusMode = (isRefreshing || !data)
-    ? 'refreshing'
-    : (error && data)
-      ? 'error'
-      : isStaleData
-        ? 'stale'
-        : 'live';
+function DownloadMenu({ timeRange, disabled }) {
+  const [open, setOpen] = useState(false);
+  const [failed, setFailed] = useState(false);
+  const wrapRef = useRef(null);
 
-  const statusLabel = statusMode === 'refreshing'
-    ? (data ? 'Refreshing...' : 'Connecting...')
-    : statusMode === 'error'
-      ? 'Connection Error'
-      : statusMode === 'stale'
-        ? 'Historical Data'
-        : 'Live Integration';
+  useEffect(() => {
+    if (!open) return undefined;
+    const onKey = (event) => {
+      if (event.key === 'Escape') setOpen(false);
+    };
+    const onClick = (event) => {
+      if (wrapRef.current && !wrapRef.current.contains(event.target)) setOpen(false);
+    };
+    document.addEventListener('keydown', onKey);
+    document.addEventListener('mousedown', onClick);
+    return () => {
+      document.removeEventListener('keydown', onKey);
+      document.removeEventListener('mousedown', onClick);
+    };
+  }, [open]);
 
-  // Only block the whole screen if we have nothing to show. When a background
-  // refresh fails we keep the last good data and show a warning in the header.
-  if (error && !data) {
-    return (
-      <div className="error-screen" role="alert">
-        <h2>Failed to Load Data</h2>
-        <p>{error}</p>
-        <p>The server may still be starting. Trying again automatically.</p>
-        <button type="button" className="retry-btn" onClick={retry}>Retry</button>
-      </div>
-    );
+  const summaryRange = timeRange === 'MTD' ? 'MTD' : '7D';
+
+  async function download(type, range) {
+    setOpen(false);
+    setFailed(false);
+    try {
+      const baseUrl = import.meta.env.VITE_API_URL ?? 'http://localhost:8000';
+      const params = new URLSearchParams({ type });
+      if (type !== 'forecast') params.set('range', range);
+      const res = await fetch(`${baseUrl}/api/v1/metrics/report?${params}`);
+      if (!res.ok) throw new Error('download failed');
+      const blob = await res.blob();
+      const url = URL.createObjectURL(blob);
+      const link = document.createElement('a');
+      const match = /filename="([^"]+)"/.exec(res.headers.get('Content-Disposition') || '');
+      link.href = url;
+      link.download = match ? match[1] : 'EcoShift.csv';
+      document.body.appendChild(link);
+      link.click();
+      link.remove();
+      URL.revokeObjectURL(url);
+    } catch {
+      setFailed(true);
+    }
   }
 
   return (
-    <div className="app-container">
-      {/* Top Bar Navigation — Logo | Alerts (center) | Status */}
-      <header className="dashboard-header">
-        <div className="header-brand">
-          <h2>EcoShift</h2>
-          <p className="brand-subtitle">Energy &amp; Emissions Tracker</p>
+    <div className="download" ref={wrapRef}>
+      <button
+        type="button"
+        className="download-btn"
+        aria-haspopup="menu"
+        aria-expanded={open}
+        disabled={disabled}
+        onClick={() => setOpen((v) => !v)}
+      >
+        Download CSV
+      </button>
+      {open && (
+        <div className="download-menu" role="menu">
+          <button type="button" role="menuitem" onClick={() => download('timeseries', timeRange)}>
+            This chart
+          </button>
+          <button type="button" role="menuitem" onClick={() => download('summary', summaryRange)}>
+            Daily summary
+          </button>
+          <button type="button" role="menuitem" onClick={() => download('forecast', timeRange)}>
+            Forecast
+          </button>
         </div>
-        <div className="header-alerts-slot">
-          <AlertPanel alerts={activeAlerts} mode="header" />
-        </div>
-        <div className="header-status-group">
-          {error && data && (
-            <span className="stale-data-warning" role="status" title={error}>
-              {dataRange !== timeRange
-                ? `Could not load ${timeRange}, showing ${dataRange}`
-                : 'Refresh failed, showing last data'}
-              <button type="button" className="retry-btn retry-btn-inline" onClick={retry}>Retry</button>
-            </span>
-          )}
-          {lastUpdated && (
-            <span className="last-checked-label">
-              Checked: {lastUpdated.toLocaleTimeString()}
-            </span>
-          )}
-          <div className={`status-indicator status-${statusMode}`}>
-            <span
-              className={statusMode === 'refreshing' ? 'spinner-small status-spinner' : 'pulse-dot'}
-              aria-hidden="true"
-            ></span>
-            <span>{statusLabel}</span>
-          </div>
-        </div>
-      </header>
-
-      <div className="app-content-layout">
-        {/* Sidebar Navigation */}
-        <nav className="sidebar" aria-label="Main navigation">
-          <ul className="nav-links">
-            <li className={activeTab === 'dashboard' ? 'active' : ''}>
-              <a
-                href="#"
-                aria-current={activeTab === 'dashboard' ? 'page' : undefined}
-                onClick={(e) => { e.preventDefault(); setActiveTab('dashboard'); }}
-              >
-                Dashboard
-              </a>
-            </li>
-            <li className={activeTab === 'reports' ? 'active' : ''}>
-              <a
-                href="#"
-                aria-current={activeTab === 'reports' ? 'page' : undefined}
-                onClick={(e) => { e.preventDefault(); setActiveTab('reports'); }}
-              >
-                Reports
-              </a>
-            </li>
-          </ul>
-          <div className="sidebar-bottom">
-            <ul className="nav-links">
-              <li className={activeTab === 'about' ? 'active' : ''}>
-                <a
-                  href="#"
-                  aria-current={activeTab === 'about' ? 'page' : undefined}
-                  onClick={(e) => { e.preventDefault(); setActiveTab('about'); }}
-                >
-                  About
-                </a>
-              </li>
-              <li>
-                <a
-                  href="#"
-                  aria-haspopup="dialog"
-                  onClick={(e) => { e.preventDefault(); setIsSettingsOpen(true); }}
-                >
-                  Settings
-                </a>
-              </li>
-            </ul>
-          </div>
-        </nav>
-
-        <div className="main-wrapper">
-          {loading && !data ? (
-            <SkeletonDashboard />
-          ) : (
-            <main className="dashboard-container">
-              {activeTab === 'dashboard' ? (
-                <>
-                  <section className="controls-section">
-                    <Controls
-                      timeRange={timeRange}
-                      setTimeRange={setTimeRange}
-                      metric={metric}
-                      setMetric={setMetric}
-                    />
-                  </section>
-
-                  <section className="charts-grid">
-                    <div className={`chart-container glass-panel ${isExceeded ? 'critical-glow' : ''}`}>
-                      <div className="chart-header-row">
-                        <div className="chart-header">
-                          <h2>
-                            {metric === 'energy_draw' ? 'Energy Draw' : 'Carbon Emissions'}{' '}
-                            {settings.unitPreference === 'large'
-                              ? (metric === 'energy_draw' ? '(MWh)' : '(Tonnes CO₂)')
-                              : (metric === 'energy_draw' ? '(kWh)' : '(kgCO₂)')}
-                          </h2>
-                          <button
-                            type="button"
-                            className="info-tooltip"
-                            aria-label="Chart help: Solid lines show observed actuals. Dashed lines show the 24-hour forecast from the latest observation. Hover any point for exact values."
-                            data-tip="Solid lines show observed actuals. Dashed lines show the 24-hour forecast from the latest observation. Hover any point for exact values."
-                          >
-                            ?
-                          </button>
-                        </div>
-                        {firstActualMs > 0 && latestActualMs > 0 && (
-                          <p className="chart-coverage-note">
-                            Observed: {formatTimestampShort(firstActualMs)} – {formatTimestampShort(latestActualMs)}
-                            {forecastEndMs > latestActualMs ? ' · +24h forecast' : ''}
-                          </p>
-                        )}
-                        {forecastAccuracyLine && (
-                          <p className="chart-coverage-note">{forecastAccuracyLine}</p>
-                        )}
-                      </div>
-
-                      {isStaleData && (
-                        <div className="stale-forecast-banner" role="status">
-                          Historical snapshot: latest observation is from {formatTimestampShort(latestActualMs)}.
-                          {data?.metadata?.data_refresh_in_progress
-                            ? ' Updating to the latest data...'
-                            : isForecastInPast
-                              ? ' The 24-hour forecast window has already elapsed and does not represent current grid conditions.'
-                              : ' Data is older than the typical 24–28h NESO delay.'}
-                        </div>
-                      )}
-                      
-                      {/* Wrapping chart to overlay local loader */}
-                      <div className="chart-relative-wrapper">
-                          {(isRefreshing || isReloadingWithData) && (
-                              <div className="chart-loading-overlay">
-                                  <Loader2 className="spinner" size={48} aria-label="Loading chart data" />
-                              </div>
-                          )}
-                          <OverlayChart data={data?.timeseries} metric={metric} />
-                      </div>
-
-                      <div className="ml-disclaimer">
-                        Note: The 24-hour forecast is an estimate from recent history and should be used for guidance only. Actual energy draw and carbon emissions may vary.
-                      </div>
-                    </div>
-                  </section>
-                </>
-              ) : (
-                <Suspense fallback={<div className="tab-loading"><Loader2 className="spinner" size={32} /></div>}>
-                  {activeTab === 'reports' ? <Reports /> : activeTab === 'about' ? <About /> : null}
-                </Suspense>
-              )}
-
-              <SettingsModal
-                isOpen={isSettingsOpen}
-                onClose={() => setIsSettingsOpen(false)}
-              />
-
-              {(activeTab === 'reports' || activeTab === 'about') && (
-                <footer className="dashboard-footer">
-                  <p>Data powered by NESO Demand &amp; Carbon Intensity APIs. ML forecasts are estimates only.</p>
-                </footer>
-              )}
-            </main>
-          )}
-        </div>
-      </div>
+      )}
+      {failed && <span className="download-fail">Download failed</span>}
     </div>
   );
 }
 
-export default App;
+export default function App() {
+  const [timeRange, setTimeRange] = useState('24H');
+  const [metric, setMetric] = useState('energy_draw');
+  const { data, dataRange, loading, error, retry } = useData(timeRange);
+  const [nowMs, setNowMs] = useState(Date.now);
+
+  useEffect(() => {
+    const timer = setInterval(() => setNowMs(Date.now()), 30000);
+    return () => clearInterval(timer);
+  }, []);
+
+  if (loading && !data) {
+    return <p className="page-message">Loading...</p>;
+  }
+
+  if (error && !data) {
+    return (
+      <div className="page-message" role="alert">
+        <p>Could not reach the server.</p>
+        <button type="button" onClick={retry}>Try again</button>
+      </div>
+    );
+  }
+
+  const timeseries = data?.timeseries || [];
+  const latest = latestActual(timeseries);
+  const latestTs = latest?.timestamp || data?.metadata?.latest_actual || null;
+  const status = dataStatus(latestTs, nowMs);
+
+  const demandNow = latest && finite(latest.energy_draw?.actual) ? latest.energy_draw.actual : null;
+  const yesterdayTs = latestTs
+    ? new Date(new Date(latestTs).getTime() - 24 * 60 * 60 * 1000).toISOString().replace('.000Z', 'Z')
+    : null;
+  const yesterdayRow = yesterdayTs ? findByTime(timeseries, yesterdayTs) : null;
+  const yesterdayDemand = yesterdayRow && finite(yesterdayRow.energy_draw?.actual)
+    ? yesterdayRow.energy_draw.actual
+    : null;
+
+  const carbonNow = latest && finite(latest.carbon_emissions?.actual) ? latest.carbon_emissions.actual : null;
+  const intensity = finite(demandNow) && demandNow > 0 && finite(carbonNow)
+    ? (carbonNow / demandNow)
+    : null;
+
+  const peak = nextPeak(timeseries, latestTs);
+  const missing = missingHours(timeseries, metric);
+  const line = accuracyLine(data?.metadata?.forecast_accuracy, metric);
+
+  let headerNote = '';
+  if (error && data) {
+    headerNote = dataRange && dataRange !== timeRange
+      ? 'Could not load this range. Showing the last data.'
+      : 'Could not refresh. Showing the last data.';
+  }
+
+  return (
+    <div className="app">
+      <header className="header">
+        <div className="brand">
+          <h1>EcoShift</h1>
+          <p>Great Britain's electricity demand and CO2</p>
+        </div>
+        <div className="header-right">
+          {headerNote && <span className="header-note">{headerNote}</span>}
+          {status.text && (
+            <span className={`data-age ${status.stale ? 'stale' : 'fresh'}`}>
+              <span className="dot" aria-hidden="true" />
+              {status.text}
+            </span>
+          )}
+          <DownloadMenu timeRange={timeRange} disabled={!data} />
+        </div>
+      </header>
+
+      <section className="tiles">
+        <article className="tile">
+          <h2>Demand now</h2>
+          <p className="tile-value">{finite(demandNow) ? `${demandNow.toFixed(1)} GW` : DASH}</p>
+          <p className="tile-note">{demandNote(demandNow, yesterdayDemand) || DASH}</p>
+        </article>
+        <article className="tile">
+          <h2>CO2 per kWh now</h2>
+          <p className="tile-value">{finite(intensity) ? `${Math.round(intensity)} g` : DASH}</p>
+          <p className="tile-note">{co2Band(intensity) || DASH}</p>
+        </article>
+        <article className="tile">
+          <h2>Next peak</h2>
+          <p className="tile-value">{peak ? `${peak.value.toFixed(1)} GW` : DASH}</p>
+          <p className="tile-note">{peak ? peakWhen(peak.timestamp, nowMs) : DASH}</p>
+        </article>
+      </section>
+
+      <Controls
+        timeRange={timeRange}
+        setTimeRange={setTimeRange}
+        metric={metric}
+        setMetric={setMetric}
+      />
+
+      <div className="chart-panel">
+        <OverlayChart data={timeseries} metric={metric} timeRange={timeRange} />
+      </div>
+
+      <p className="accuracy">
+        {line}
+        {missing > 0 && ` The source has no ${metric === 'energy_draw' ? 'demand' : 'CO2'} data for ${missing} of the hours shown.`}
+      </p>
+
+      <details className="sources">
+        <summary>Where the numbers come from</summary>
+        <ul>
+          <li>Demand: Elexon for the last day, every half hour; NESO before that.</li>
+          <li>CO2 per kWh: Carbon Intensity API.</li>
+          <li>Tonnes per hour = demand in GW times CO2 per kWh.</li>
+          <li>The forecast is the method with the smallest recent error: a trained model, same hour yesterday, or same hour last week.</li>
+        </ul>
+      </details>
+    </div>
+  );
+}

@@ -9,9 +9,8 @@ Endpoints:
 
 Background tasks:
     - Startup refresh when the newest observation is older than the stale limit
-    - Hourly data refresh (NESO + Carbon Intensity re-ingestion)
-    - Model retraining every 168 hourly refresh cycles, when data advances by more than a week, or when
-      there is no model this version can use
+    - Data refresh every 15 minutes (NESO + Elexon + Carbon Intensity)
+    - Model retraining when the model is a week old or missing
 """
 
 import asyncio
@@ -49,11 +48,10 @@ logger = logging.getLogger(__name__)
 
 VALID_RANGES = {"24H", "7D", "MTD"}
 VALID_REPORT_TYPES = {"timeseries", "summary", "forecast", "alerts"}
-RETRAIN_INTERVAL_REFRESHES = 168  # 168 hourly refreshes = 7 days (~weekly)
 
 # Lazy-loaded ML model — rebuilt on retrain, force-reloaded by setting to None
-MODEL_FILE = Path(__file__).parent.parent / "ml" / "forecaster.pkl"
-HISTORICAL_FILE = Path(__file__).parent.parent / "data" / "historical_data.parquet"
+MODEL_FILE = Path(__file__).parent.parent / "ml" / "forecaster_gw.pkl"
+HISTORICAL_FILE = Path(__file__).parent.parent / "data" / "demand.parquet"
 
 _model_lock = threading.Lock()
 forecaster = None
@@ -66,12 +64,11 @@ _forecast_cache = {
 _CACHE_MAX_ENTRIES = 20  # maximum number of cached responses before LRU eviction
 _cache_generation = 0  # goes up with every clear, so a slower request cannot put old data back
 
-_refresh_count = 0
 _last_refresh_at = None   # ISO timestamp of last successful refresh
 _last_refresh_error = None  # string description of last refresh error
 _refresh_in_progress = False
 _refresh_lock = asyncio.Lock()
-RETRAIN_ADVANCE_DAYS = 7
+RETRAIN_AFTER_DAYS = 7
 
 
 def get_forecaster():
@@ -83,8 +80,10 @@ def get_forecaster():
 
 
 def model_needs_training() -> bool:
-    """True when there is no model file, or only one this version cannot use."""
-    return getattr(get_forecaster(), "artifact", None) is None
+    """True when there is no model this version can use, or it is a week old."""
+    if getattr(get_forecaster(), "artifact", None) is None:
+        return True
+    return time.time() - MODEL_FILE.stat().st_mtime > RETRAIN_AFTER_DAYS * 86400
 
 
 def clear_forecast_cache():
@@ -139,18 +138,6 @@ def latest_observation_time() -> Optional[datetime]:
         return None
 
 
-def data_is_stale(now: Optional[datetime] = None) -> bool:
-    """True when observations are missing or older than settings.stale_after_hours."""
-    latest = latest_observation_time()
-    if latest is None:
-        return True
-    if latest.tzinfo is None:
-        latest = latest.replace(tzinfo=timezone.utc)
-    current = now or datetime.now(timezone.utc)
-    age_hours = (current - latest).total_seconds() / 3600.0
-    return age_hours > settings.stale_after_hours
-
-
 def _refresh_retry_seconds() -> float:
     # Keep a floor so a misconfigured retry interval cannot spin in a tight loop.
     return float(max(30, int(settings.refresh_retry_seconds)))
@@ -166,7 +153,7 @@ async def perform_data_refresh() -> bool:
     Serves the previous parquet/cache until the new file is written.
     Returns True when ingestion succeeded.
     """
-    global _refresh_count, forecaster, _last_refresh_at, _last_refresh_error, _refresh_in_progress
+    global forecaster, _last_refresh_at, _last_refresh_error, _refresh_in_progress
 
     if _refresh_lock.locked():
         logger.warning("Refresh already running; skipping overlapping request.")
@@ -176,9 +163,6 @@ async def perform_data_refresh() -> bool:
         _refresh_in_progress = True
         backend_dir = str(Path(__file__).parent.parent)
         try:
-            _refresh_count += 1
-            logger.info("Background refresh #%d...", _refresh_count)
-            previous_latest = latest_observation_time()
             ok = await run_subprocess("data/data_ingest.py", backend_dir)
             if not ok:
                 _last_refresh_error = "Data ingestion subprocess failed"
@@ -190,12 +174,7 @@ async def perform_data_refresh() -> bool:
             _last_refresh_at = datetime.now(timezone.utc).isoformat()
             _last_refresh_error = None
 
-            new_latest = latest_observation_time()
-            advanced_enough = False
-            if previous_latest is not None and new_latest is not None:
-                advanced_enough = (new_latest - previous_latest) > timedelta(days=RETRAIN_ADVANCE_DAYS)
-            weekly = _refresh_count % RETRAIN_INTERVAL_REFRESHES == 0
-            if advanced_enough or weekly or model_needs_training():
+            if model_needs_training():
                 logger.info("Retraining ML model...")
                 trained = await run_subprocess("ml/train_model.py", backend_dir)
                 if trained:
@@ -216,19 +195,10 @@ async def perform_data_refresh() -> bool:
 
 
 async def refresh_data_periodically():
-    # Free hosts sleep when idle and wake with build-time files, so a stale
-    # snapshot must be refreshed immediately instead of waiting one hour.
-    if data_is_stale() or model_needs_training():
-        logger.info("Newest observation or the model is out of date; refreshing immediately.")
-        ok = await perform_data_refresh()
-        next_delay = _refresh_interval_seconds() if ok else _refresh_retry_seconds()
-    else:
-        next_delay = _refresh_interval_seconds()  # build already ran ingest+train
-
+    # The first refresh comes at the start: the program is opened to see the newest numbers.
     while True:
-        await asyncio.sleep(next_delay)
         ok = await perform_data_refresh()
-        next_delay = _refresh_interval_seconds() if ok else _refresh_retry_seconds()
+        await asyncio.sleep(_refresh_interval_seconds() if ok else _refresh_retry_seconds())
 
 
 @asynccontextmanager
@@ -409,8 +379,8 @@ def _get_timeseries_data(range: str = "24H") -> dict:
 
     if range != "24H":
         # Rebuild timeseries: full historical actuals + future ML predictions
-        energy_col = 'energy_draw_kwh' if 'energy_draw_kwh' in df_display.columns else 'energy_draw'
-        carbon_col = 'carbon_emissions_kg' if 'carbon_emissions_kg' in df_display.columns else 'carbon_emissions'
+        energy_col = 'demand_gw' if 'demand_gw' in df_display.columns else 'energy_draw'
+        carbon_col = 'carbon_t' if 'carbon_t' in df_display.columns else 'carbon_emissions'
 
         historical_ts = []
         for _, row in df_display.sort_values('timestamp').iterrows():
@@ -498,10 +468,10 @@ def _build_timeseries_csv(timeseries: list) -> str:
     writer = csv.writer(output)
     writer.writerow([
         "Timestamp",
-        "Energy Draw Actual (kWh)",
-        "Energy Draw Predicted (kWh)",
-        "Carbon Emissions Actual (kgCO2)",
-        "Carbon Emissions Predicted (kgCO2)",
+        "Demand Actual (GW)",
+        "Demand Predicted (GW)",
+        "Carbon Actual (tCO2/h)",
+        "Carbon Predicted (tCO2/h)",
     ])
     for row in timeseries:
         writer.writerow([
@@ -541,14 +511,14 @@ def _build_summary_csv(timeseries: list) -> str:
     writer = csv.writer(output)
     writer.writerow([
         "Date",
-        "Energy Hours",
-        "Total Energy Draw (kWh)",
-        "Peak Energy Draw (kWh)",
-        "Avg Hourly Energy Draw (kWh)",
+        "Demand Hours",
+        "Total Demand (GWh)",
+        "Peak Demand (GW)",
+        "Avg Hourly Demand (GW)",
         "Carbon Hours",
-        "Total Carbon Emissions (kgCO2)",
-        "Peak Carbon Emissions (kgCO2)",
-        "Avg Hourly Carbon Emissions (kgCO2)",
+        "Total Carbon (tCO2)",
+        "Peak Carbon (tCO2/h)",
+        "Avg Hourly Carbon (tCO2/h)",
     ])
     for day in sorted(days.keys()):
         e = days[day]["energy_actuals"]
@@ -581,8 +551,8 @@ def _build_forecast_csv(timeseries: list) -> str:
     writer = csv.writer(output)
     writer.writerow([
         "Forecast Timestamp",
-        "Predicted Energy Draw (kWh)",
-        "Predicted Carbon Emissions (kgCO2)",
+        "Predicted Demand (GW)",
+        "Predicted Carbon (tCO2/h)",
     ])
     for row in timeseries:
         ts = row.get("timestamp", "")
@@ -607,7 +577,7 @@ def _build_forecast_csv(timeseries: list) -> str:
     return output.getvalue()
 
 
-def _build_alerts_csv(timeseries: list, energy_threshold: float = 300.0, carbon_threshold: float = 60.0) -> str:
+def _build_alerts_csv(timeseries: list, energy_threshold: float = 40.0, carbon_threshold: float = 6000.0) -> str:
     """Alert history: every hour where an actual reading breached a threshold."""
     output = io.StringIO()
     writer = csv.writer(output)
@@ -627,7 +597,7 @@ def _build_alerts_csv(timeseries: list, energy_threshold: float = 300.0, carbon_
             writer.writerow([
                 ts,
                 "PEAK_GRID_DRAW",
-                "Energy Draw (kWh)",
+                "Demand (GW)",
                 round(e_actual, 2),
                 energy_threshold,
                 round(e_actual - energy_threshold, 2),
@@ -636,7 +606,7 @@ def _build_alerts_csv(timeseries: list, energy_threshold: float = 300.0, carbon_
             writer.writerow([
                 ts,
                 "HIGH_CARBON_EMISSIONS",
-                "Carbon Emissions (kgCO2)",
+                "Carbon (tCO2/h)",
                 round(c_actual, 2),
                 carbon_threshold,
                 round(c_actual - carbon_threshold, 2),

@@ -1,13 +1,8 @@
 """
-Data ingestion pipeline — fetches live data from two UK government APIs and
-merges them into a single hourly Parquet file for the ML model and API layer.
+Fetch GB demand and carbon intensity, then write hourly demand.parquet.
 
-Sources:
-    1. NESO National Grid (resource 177f6fa4) — half-hourly national electricity demand
-    2. Carbon Intensity API — half-hourly grid carbon intensity (gCO2/kWh)
-
-Output:
-    backend/data/historical_data.parquet  (columns: energy_draw_kwh, carbon_emissions_kg)
+NESO national demand lags 24-28 hours. Elexon half-hourly outturn fills
+every half hour after the last NESO reading. NESO wins on overlap.
 """
 
 import os
@@ -23,9 +18,9 @@ from zoneinfo import ZoneInfo
 import requests
 import pandas as pd
 
-# Set up simple logging
-logging.basicConfig(level=logging.INFO, format='%(asctime)s %(levelname)s %(name)s: %(message)s')
+logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
 logger = logging.getLogger(__name__)
+
 
 def fetch_with_retry(fetch_fn, retries=3, delay=5):
     """Call fetch_fn, retrying up to `retries` times on failure."""
@@ -38,34 +33,34 @@ def fetch_with_retry(fetch_fn, retries=3, delay=5):
                 time.sleep(delay)
     raise RuntimeError(f"All {retries} attempts failed.")
 
-# Constants
+
 OUTPUT_DIR = str(Path(__file__).resolve().parent)
-PARQUET_PATH = os.path.join(OUTPUT_DIR, "historical_data.parquet")
+PARQUET_PATH = os.path.join(OUTPUT_DIR, "demand.parquet")
 REQUEST_TIMEOUT = 30
 UK_TZ = ZoneInfo("Europe/London")
-MIN_OVERWRITE_ROWS = 48  # Refuse to replace a healthy dataset with a partial-outage snippet
+MIN_OVERWRITE_ROWS = 48
 
-NESO_RESOURCE_ID = "177f6fa4-ae49-4182-81ea-0c6b35f26ca6" # Demand Data Update (live, daily updated)
+NESO_RESOURCE_ID = "177f6fa4-ae49-4182-81ea-0c6b35f26ca6"
 NESO_API_URL = "https://api.neso.energy/api/3/action/datastore_search"
-
+ELEXON_API_URL = "https://data.elexon.co.uk/bmrs/api/v1/demand/outturn"
 CARBON_API_URL_BASE = "https://api.carbonintensity.org.uk/intensity"
 
+
 def fetch_carbon_intensity(start_time, end_time):
-    # Carbon Intensity API restricts query range to 14 days.
-    # We chunk the time range into 14-day intervals and extend by 30 minutes so
-    # the half-hour settlement period starting at end_time is included.
+    # Carbon Intensity API allows at most 14 days per request.
+    # Extend by 30 minutes so the half hour starting at end_time is included.
     records = []
     chunk_start = start_time
     query_end = end_time + timedelta(minutes=30)
     limit_delta = timedelta(days=14)
-    
+
     while chunk_start < query_end:
         chunk_end = min(chunk_start + limit_delta, query_end)
         start_str = chunk_start.strftime("%Y-%m-%dT%H:%MZ")
         end_str = chunk_end.strftime("%Y-%m-%dT%H:%MZ")
         url = f"{CARBON_API_URL_BASE}/{start_str}/{end_str}"
-        
-        headers = {'Accept': 'application/json'}
+
+        headers = {"Accept": "application/json"}
         try:
             response = requests.get(url, headers=headers, timeout=REQUEST_TIMEOUT)
             response.raise_for_status()
@@ -73,26 +68,27 @@ def fetch_carbon_intensity(start_time, end_time):
             status_code = e.response.status_code if e.response is not None else "Unknown"
             logger.error(f"Carbon Intensity API HTTP error: status_code={status_code}, error={e}")
             raise
-            
-        data = response.json().get('data', [])
+
+        data = response.json().get("data", [])
         for item in data:
-            intensity = item.get('intensity') or {}
-            if 'from' not in item:
+            intensity = item.get("intensity") or {}
+            if "from" not in item:
                 continue
             records.append({
-                'timestamp': item['from'],
-                'intensity_actual': intensity.get('actual'),
-                'intensity_forecast': intensity.get('forecast')
+                "timestamp": item["from"],
+                "intensity_actual": intensity.get("actual"),
+                "intensity_forecast": intensity.get("forecast"),
             })
         chunk_start = chunk_end
-        
+
     df_carbon = pd.DataFrame(records)
     if not df_carbon.empty:
-        df_carbon['timestamp'] = pd.to_datetime(df_carbon['timestamp'], utc=True)
-        df_carbon.drop_duplicates(subset=['timestamp'], inplace=True)
-        df_carbon.set_index('timestamp', inplace=True)
+        df_carbon["timestamp"] = pd.to_datetime(df_carbon["timestamp"], utc=True)
+        df_carbon.drop_duplicates(subset=["timestamp"], inplace=True)
+        df_carbon.set_index("timestamp", inplace=True)
         df_carbon.sort_index(inplace=True)
     return df_carbon
+
 
 def _parse_settlement_date(raw_date: str) -> datetime:
     for fmt in ("%Y-%m-%dT%H:%M:%S", "%Y-%m-%d", "%d-%b-%Y"):
@@ -102,12 +98,13 @@ def _parse_settlement_date(raw_date: str) -> datetime:
             continue
     raise ValueError(f"Unrecognized SETTLEMENT_DATE format: {raw_date!r}")
 
+
 def fetch_neso_demand(limit=500):
     params = {
-        'resource_id': NESO_RESOURCE_ID,
-        'limit': limit,
-        'sort': '_id desc',
-        'filters': '{"FORECAST_ACTUAL_INDICATOR": "A"}'  # Actuals only, exclude future forecasts
+        "resource_id": NESO_RESOURCE_ID,
+        "limit": limit,
+        "sort": "_id desc",
+        "filters": '{"FORECAST_ACTUAL_INDICATOR": "A"}',
     }
     try:
         response = requests.get(NESO_API_URL, params=params, timeout=REQUEST_TIMEOUT)
@@ -118,63 +115,129 @@ def fetch_neso_demand(limit=500):
         raise
 
     payload = response.json()
-    if payload.get('success') is False or 'result' not in payload:
+    if payload.get("success") is False or "result" not in payload:
         raise ValueError(f"NESO API returned an unsuccessful payload: {payload.get('error', 'missing result')}")
-    records = payload['result'].get('records', [])
-    
-    # GB settlement dates and periods are defined in UK local time (Europe/London):
-    # 48 periods normally, 46 on spring clock-change day, 50 on autumn clock-change day.
-    # Converting local midnight to UTC before adding 30-minute offsets maps every period
-    # (including BST and both DST transition days) to its exact UTC start timestamp.
+    records = payload["result"].get("records", [])
+
+    # Settlement dates and periods are UK local time: 48 periods normally,
+    # 46 on the spring clock-change day, 50 on the autumn clock-change day.
     parsed_records = []
     for r in records:
         try:
-            dt = _parse_settlement_date(str(r['SETTLEMENT_DATE']))
-            period_offset = int(r['SETTLEMENT_PERIOD']) - 1
+            dt = _parse_settlement_date(str(r["SETTLEMENT_DATE"]))
+            period_offset = int(r["SETTLEMENT_PERIOD"]) - 1
         except (KeyError, TypeError, ValueError) as e:
             logger.warning(f"Skipping malformed NESO record: {e}")
             continue
 
         midnight_uk = datetime(dt.year, dt.month, dt.day, 0, 0, tzinfo=UK_TZ)
         record_time = midnight_uk.astimezone(timezone.utc) + timedelta(minutes=30 * period_offset)
-        
-        nd_val = r.get('ND')
+
+        nd_val = r.get("ND")
         try:
-            demand_mw = float(nd_val) if nd_val is not None and nd_val != '' else None
+            demand_mw = float(nd_val) if nd_val is not None and nd_val != "" else None
         except (TypeError, ValueError):
             demand_mw = None
 
         parsed_records.append({
-            'timestamp': record_time,
-            'national_demand_mw': demand_mw
+            "timestamp": record_time,
+            "national_demand_mw": demand_mw,
         })
-        
+
     df_neso = pd.DataFrame(parsed_records)
     if not df_neso.empty:
-        df_neso.set_index('timestamp', inplace=True)
-        df_neso = df_neso[~df_neso.index.duplicated(keep='last')]
-        # Sort index because _id desc means reverse chronological
+        df_neso.set_index("timestamp", inplace=True)
+        df_neso = df_neso[~df_neso.index.duplicated(keep="last")]
         df_neso.sort_index(inplace=True)
     return df_neso
+
+
+def fetch_elexon_demand(date_from: str, date_to: str) -> pd.DataFrame:
+    """Half-hourly GB demand outturn from Elexon, in MW, indexed by startTime."""
+    params = {
+        "settlementDateFrom": date_from,
+        "settlementDateTo": date_to,
+        "format": "json",
+    }
+    response = requests.get(ELEXON_API_URL, params=params, timeout=REQUEST_TIMEOUT)
+    response.raise_for_status()
+    records = response.json().get("data") or []
+
+    parsed = []
+    for item in records:
+        start = item.get("startTime")
+        raw = item.get("initialDemandOutturn")
+        if not start:
+            continue
+        try:
+            demand_mw = float(raw) if raw is not None and raw != "" else None
+        except (TypeError, ValueError):
+            demand_mw = None
+        parsed.append({"timestamp": start, "national_demand_mw": demand_mw})
+
+    df = pd.DataFrame(parsed)
+    if df.empty:
+        return df
+    df["timestamp"] = pd.to_datetime(df["timestamp"], utc=True)
+    df = df.dropna(subset=["timestamp"])
+    df.set_index("timestamp", inplace=True)
+    df = df[~df.index.duplicated(keep="last")]
+    df.sort_index(inplace=True)
+    return df
+
+
+def _utc_index(df: pd.DataFrame) -> pd.DataFrame:
+    if df is None or df.empty:
+        return df
+    out = df.copy()
+    if out.index.tz is None:
+        out.index = out.index.tz_localize("UTC")
+    else:
+        out.index = out.index.tz_convert("UTC")
+    return out
+
+
+def fill_after_neso(df_neso: pd.DataFrame, df_elexon: pd.DataFrame) -> pd.DataFrame:
+    """Keep NESO wherever it exists; add Elexon half hours after the last NESO reading."""
+    if df_elexon is None or df_elexon.empty:
+        return df_neso
+    last_neso = df_neso.index.max()
+    extra = df_elexon.loc[df_elexon.index > last_neso, ["national_demand_mw"]]
+    if extra.empty:
+        return df_neso
+    combined = pd.concat([df_neso, extra])
+    combined = combined[~combined.index.duplicated(keep="first")]
+    combined.sort_index(inplace=True)
+    return combined
+
 
 def calculate_fetch_limit(now: Optional[datetime] = None):
     """Fetch about 8 weeks of half-hourly records, and at least month-to-date."""
     if now is None:
         now = datetime.now(timezone.utc)
-    # 8 weeks gives the weekly lag features more history than a single month.
     days_needed = max(56, now.day)
     if now.day <= 3:
-        # NESO lags 24-28h, so early in a month the latest actual can still be in the previous month
         prev_month_days = (now.replace(day=1) - timedelta(days=1)).day
         days_needed = max(days_needed, prev_month_days + now.day)
-    # +2 days buffer for API lag, +2 periods for 50-period autumn DST day
     return (days_needed + 2) * 48 + 2
+
+
+def _drop_incomplete_last_hour(df_half: pd.DataFrame, df_hourly: pd.DataFrame) -> pd.DataFrame:
+    """Drop the last hour when only one of its two half hours is present."""
+    if df_hourly.empty:
+        return df_hourly
+    last_hour = df_hourly.index.max()
+    halves = df_half["national_demand_mw"].resample("1h").count()
+    if int(halves.get(last_hour, 0)) < 2:
+        return df_hourly.iloc[:-1]
+    return df_hourly
+
 
 def main():
     os.makedirs(OUTPUT_DIR, exist_ok=True)
 
     limit = calculate_fetch_limit()
-    logger.info(f"Fetching NESO Demand data (limit={limit})")
+    logger.info(f"Fetching NESO demand (limit={limit})")
     try:
         df_neso = fetch_with_retry(lambda: fetch_neso_demand(limit=limit))
     except RuntimeError as e:
@@ -185,9 +248,21 @@ def main():
         logger.error("NESO returned empty dataset.")
         sys.exit(1)
 
-    # NESO data often lags. Use its date range to fetch Carbon Intensity data.
-    start_time = df_neso.index.min()
-    end_time = df_neso.index.max()
+    df_neso = _utc_index(df_neso)
+    df_demand = df_neso
+    last_neso = df_neso.index.max()
+    date_from = last_neso.tz_convert(UK_TZ).strftime("%Y-%m-%d")
+    date_to = datetime.now(UK_TZ).strftime("%Y-%m-%d")
+    try:
+        df_elexon = _utc_index(fetch_elexon_demand(date_from, date_to))
+        df_demand = fill_after_neso(df_neso, df_elexon)
+        added = len(df_demand) - len(df_neso)
+        logger.info(f"Elexon filled {added} half hours after {last_neso}")
+    except Exception as e:
+        logger.warning(f"Elexon fetch failed; continuing with NESO only: {e}")
+
+    start_time = df_demand.index.min()
+    end_time = df_demand.index.max()
 
     logger.info(f"Fetching Carbon Intensity data from {start_time} to {end_time}")
     try:
@@ -195,43 +270,32 @@ def main():
     except RuntimeError as e:
         logger.error(f"Carbon Intensity fetch failed after retries: {e}")
         sys.exit(1)
-    
+
     if df_carbon.empty:
         logger.error("Failed to fetch Carbon data for the given range.")
         sys.exit(1)
-        
-    logger.info(f"NESO demand index range: {df_neso.index.min()} to {df_neso.index.max()}")
+
+    logger.info(f"Demand index range: {df_demand.index.min()} to {df_demand.index.max()}")
     logger.info(f"Carbon intensity index range: {df_carbon.index.min()} to {df_carbon.index.max()}")
-        
-    # Keep every demand reading: when the Carbon Intensity API has an outage, only
-    # the carbon value is missing for those hours, not the energy value.
+
     logger.info("Merging and aligning datasets")
-    df_merged = df_neso.join(df_carbon, how='left')
-    
-    # Fill actual intensity with forecast if actual is missing
-    df_merged['intensity'] = df_merged['intensity_actual'].fillna(df_merged['intensity_forecast'])
-    
-    # Compute scaled site power rate (kW, numerically equal to kWh per 1h interval)
-    # and demand-weighted carbon emission rate (kgCO2/h) per half-hour BEFORE
-    # resampling to 1h. This weights carbon intensity by contemporaneous demand
-    # and avoids cross-multiplying mismatched half-hours when one metric is NaN.
-    SCALE_FACTOR = 0.00001
-    df_merged['energy_draw_kwh'] = df_merged['national_demand_mw'] * 1000 * SCALE_FACTOR
-    df_merged['carbon_emissions_kg'] = df_merged['energy_draw_kwh'] * df_merged['intensity'] / 1000.0
+    df_carbon = _utc_index(df_carbon)
+    df_merged = df_demand.join(df_carbon, how="left")
+    df_merged["intensity"] = df_merged["intensity_actual"].fillna(df_merged["intensity_forecast"])
+
+    # GW * gCO2/kWh is numerically tonnes of CO2 per hour.
+    df_merged["demand_gw"] = df_merged["national_demand_mw"] / 1000.0
+    df_merged["carbon_t"] = df_merged["demand_gw"] * df_merged["intensity"]
 
     logger.info("Resampling to 1-hour intervals")
-    final_cols = ['energy_draw_kwh', 'carbon_emissions_kg']
-    df_final = df_merged[final_cols].resample('1h').mean()
-    
-    # Drop rows where all are NaN
-    df_final.dropna(how='all', inplace=True)
-    
+    df_final = df_merged[["demand_gw", "carbon_t"]].resample("1h").mean()
+    df_final = _drop_incomplete_last_hour(df_merged, df_final)
+    df_final.dropna(how="all", inplace=True)
+
     if df_final.empty:
         logger.warning("No overlapping data found after merge and resampling.")
         sys.exit(1)
 
-    # Protect a healthy existing dataset from being overwritten by a partial
-    # upstream outage or by a smaller/older snapshot.
     if os.path.exists(PARQUET_PATH):
         try:
             existing = pd.read_parquet(PARQUET_PATH)
@@ -260,7 +324,6 @@ def main():
                 )
                 sys.exit(1)
 
-    # Atomic write to Parquet so concurrent API readers never see a partial file
     logger.info(f"Saving {len(df_final)} records to {PARQUET_PATH}")
     fd, tmp_path = tempfile.mkstemp(dir=OUTPUT_DIR, suffix=".parquet.tmp")
     os.close(fd)
@@ -272,6 +335,7 @@ def main():
         if os.path.exists(tmp_path):
             os.remove(tmp_path)
         raise
-    
+
+
 if __name__ == "__main__":
     main()
