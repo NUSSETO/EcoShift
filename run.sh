@@ -36,8 +36,8 @@ cd backend
 if [ ! -f data/historical_data.parquet ]; then "$PY" data/data_ingest.py; fi
 if [ ! -f ml/forecaster.pkl ]; then "$PY" ml/train_model.py; fi
 
-# Open the browser once the server answers
-(
+# Open the browser once the server answers, unless another page shows it (NO_OPEN=1)
+[ -n "${NO_OPEN:-}" ] || (
     for _ in $(seq 1 60); do
         if curl -fsS -m 2 "$URL/health" >/dev/null 2>&1; then
             if command -v open >/dev/null; then open "$URL"; else echo "Open $URL"; fi
