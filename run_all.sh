@@ -39,13 +39,13 @@ echo "Press Ctrl+C to stop both."
 # Function to clean up background processes on script exit
 cleanup() {
     echo "Stopping servers..."
-    kill $BACKEND_PID
-    kill $FRONTEND_PID
+    kill "$BACKEND_PID" 2>/dev/null || true
+    kill "$FRONTEND_PID" 2>/dev/null || true
     exit 0
 }
 
-# Trap the SIGINT (Ctrl+C) signal to run the cleanup function
-trap cleanup SIGINT
+# Trap SIGINT (Ctrl+C) and SIGTERM to run the cleanup function
+trap cleanup SIGINT SIGTERM
 
 # Wait indefinitely until interrupted
 wait

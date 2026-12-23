@@ -1,6 +1,15 @@
 import asyncio
+import os
+import sys
 import time
+
 import httpx
+import pytest
+
+# Add backend directory to path so we can import the FastAPI app directly
+sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "backend")))
+from api.main import app, clear_forecast_cache
+
 
 async def fetch(url: str, client: httpx.AsyncClient):
     start = time.perf_counter()
@@ -8,42 +17,36 @@ async def fetch(url: str, client: httpx.AsyncClient):
     elapsed = time.perf_counter() - start
     return response.status_code, elapsed
 
+
+@pytest.mark.asyncio
 async def test_non_blocking():
-    async with httpx.AsyncClient() as client:
-        # Start a request to the expensive endpoint (/api/v1/metrics/timeseries)
-        # This will trigger ML inference if the cache is empty or expired
-        start_time = time.perf_counter()
-        
+    clear_forecast_cache()
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        # Start a cold request to /api/v1/metrics/timeseries (triggers parquet load + ML inference)
         task_inference = asyncio.create_task(
-            fetch("http://127.0.0.1:8000/api/v1/metrics/timeseries", client)
+            fetch("/api/v1/metrics/timeseries", client)
         )
-        
-        # Give it a tiny moment to start processing
+
+        # Give it a moment to enter the threadpool worker
         await asyncio.sleep(0.01)
-        
-        # Now rapidly fire 5 requests to the lightweight /health endpoint
-        # If the inference is blocking the event loop (e.g. CPU-bound and synchronous), 
-        # these requests will queue up behind it and take a long time to return.
+
+        # Fire 5 concurrent requests to lightweight /health
         lightweight_tasks = [
-            fetch("http://127.0.0.1:8000/health", client) for _ in range(5)
+            fetch("/health", client) for _ in range(5)
         ]
-        
+
         light_results = await asyncio.gather(*lightweight_tasks)
         inf_status, inf_time = await task_inference
-        
-    print(f"ML Inference Request (/api/v1/metrics/timeseries): {inf_status} - {inf_time:.4f}s")
-    
-    blocked = False
-    for i, (status, t) in enumerate(light_results):
-        print(f"Lightweight Request {i+1} (/health): {status} - {t:.4f}s")
-        # If a lightweight request takes more than 50ms, it's likely being blocked by the event loop
-        if t > 0.1:
-            blocked = True
-            
-    if blocked:
-        print("WARNING: ML inference appears to be BLOCKING the event loop! Requests to /health took too long.")
-    else:
-        print("SUCCESS: ML inference is NOT blocking the event loop.")
+
+    assert inf_status == 200, f"Expected 200 from timeseries, got {inf_status}"
+    for i, (status, elapsed) in enumerate(light_results):
+        assert status == 200, f"Health check {i + 1} failed with status {status}"
+        assert elapsed < 0.5, (
+            f"Lightweight /health request {i + 1} took {elapsed:.4f}s "
+            f"(timeseries took {inf_time:.4f}s) — event loop may be blocked"
+        )
+
 
 if __name__ == "__main__":
     asyncio.run(test_non_blocking())

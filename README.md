@@ -11,22 +11,26 @@ EcoShift monitors UK national electricity grid demand and carbon intensity in re
 ## Architecture
 
 ```
-frontend/          React 18 + Vite SPA
+frontend/          React 19 + Vite SPA
   src/
     App.jsx            Root layout, client-side alert evaluation, tab routing
-    api/useData.js     Data-fetching hook (polling + caching)
+    api/useData.js     Data-fetching hook (polling with exponential backoff)
     components/
-      OverlayChart.jsx   Recharts line chart (actual vs predicted overlay)
-      AlertPanel.jsx     Header alert cards (dismissible, dual-metric)
-      Controls.jsx       Time-range + metric toggle bar
-      Reports.jsx        CSV export cards (timeseries / summary / forecast / alerts)
-      About.jsx          Data-source info and metric glossary
-      SettingsModal.jsx  Unit preference + threshold configuration
+      OverlayChart.jsx      Recharts line chart (actual vs predicted overlay)
+      AlertPanel.jsx        Header alert cards (dismissible, dual-metric)
+      Controls.jsx          Time-range + metric toggle bar
+      Reports.jsx           CSV export cards (timeseries / summary / forecast / alerts)
+      About.jsx             Data-source info and metric glossary
+      SettingsModal.jsx     Unit preference + threshold configuration
+      SkeletonDashboard.jsx Loading skeleton state
+      ErrorBoundary.jsx     Top-level React error boundary
     context/
-      SettingsContext.jsx  Persisted settings (localStorage)
+      SettingsContext.jsx   Persisted settings (localStorage)
+      useSettings.js        Settings context hook + unit conversion helper
 
 backend/           Python 3.11 — FastAPI
   api/
+    config.py          Pydantic settings (env-configurable)
     main.py            API endpoints, in-memory cache, background refresh
     alerting.py        Threshold evaluation (env-configurable)
   data/
@@ -71,15 +75,17 @@ Carbon Intensity API -----+                              |
   "metadata": {
     "device_or_site_id": "site_001",
     "timezone": "UTC",
-    "range_start": "2026-03-10T12:00:00Z",
+    "range_start": "2026-03-09T12:00:00Z",
     "range_end": "2026-03-11T12:00:00Z",
+    "latest_actual": "2026-03-10T12:00:00Z",
+    "data_refresh_in_progress": false,
     "units": { "energy_draw": "kWh", "carbon_emissions": "kgCO2" }
   },
   "timeseries": [
     {
       "timestamp": "2026-03-10T12:00:00Z",
-      "energy_draw": { "actual": 283.5, "predicted": 279.1 },
-      "carbon_emissions": { "actual": 54.2, "predicted": 53.1 }
+      "energy_draw": { "actual": 283.5, "predicted": 283.5 },
+      "carbon_emissions": { "actual": 54.2, "predicted": 54.2 }
     }
   ],
   "active_alerts": []
@@ -108,13 +114,13 @@ Carbon Intensity API -----+                              |
 - **Features (17)**: `hour`, `dayofweek`, `month`, lag features at 1/6/24/48h for both metrics, rolling means at 6/12/24h windows.
 - **Hyperparameters**: 300 estimators, max depth 6, learning rate 0.05, subsample 0.8, colsample 0.8.
 - **Bias correction**: After inference, a linearly decaying offset anchors h=0 prediction to the latest actual value (100% correction at h=0, 0% at h=24).
-- **Retraining**: Automatic — every 7th hourly background refresh (~weekly).
+- **Retraining**: Automatic — every 168 hourly background refreshes (~weekly), and whenever a refresh moves the newest observation forward by more than 7 days.
 
 ---
 
 ## Alert System
 
-Alerts are evaluated **entirely client-side** in `App.jsx`. This ensures they react instantly when the user adjusts thresholds in Settings, with no network round-trip.
+The dashboard UI evaluates alerts **client-side** in `App.jsx` so they react instantly when the user adjusts thresholds in Settings, with no network round-trip. The backend also appends server-side alerts (forecast breaches from `ml_forecast.py` and latest-actual breaches from `alerting.py`) to `/api/v1/metrics/timeseries`.
 
 - The 24-hour scan window is anchored to the **latest actual data timestamp** (not `Date.now()`) because NESO data lags 24-28h.
 - Two independent alerts: `PEAK_GRID_DRAW` (energy) and `HIGH_CARBON_EMISSIONS` (carbon).
@@ -155,10 +161,14 @@ npm run dev -- --port 3000
 
 | Variable | Default | Description |
 |----------|---------|-------------|
-| `ALLOWED_ORIGINS` | `http://localhost:5173,http://localhost:3000,...` | CORS origins (comma-separated) |
+| `ALLOWED_ORIGINS` | `http://localhost:5173,http://localhost:3000,http://127.0.0.1:5500` | CORS origins (comma-separated) |
 | `PEAK_GRID_DRAW` | `300.0` | Backend alert threshold for energy (kWh) |
 | `MAX_CARBON_EMISSIONS` | `60.0` | Backend alert threshold for carbon (kgCO2) |
-| `DISABLE_BACKGROUND_REFRESH` | `0` | Set to `1` to skip hourly data refresh |
+| `DISABLE_BACKGROUND_REFRESH` | `false` | Set to `true` or `1` to skip hourly data refresh |
+| `CACHE_TTL_SECONDS` | `300` | In-memory timeseries cache TTL in seconds |
+| `STALE_AFTER_HOURS` | `36` | If the newest observation is older than this at startup, refresh immediately |
+| `REFRESH_INTERVAL_SECONDS` | `3600` | Delay between successful background refreshes |
+| `REFRESH_RETRY_SECONDS` | `300` | Delay before retrying a failed refresh |
 
 ### Environment Variables (Frontend)
 
@@ -210,14 +220,14 @@ The build runs data ingestion and model training on each deploy — Render's fil
 
 ## Testing
 
-Tests live in `/tests/` (Playwright E2E) and `/frontend/` (filtering spec).
+Tests live in `/tests/` (pytest backend API + performance tests, and Playwright E2E + filtering specs).
 
 ```bash
-# From the tests/ directory
-npx playwright test
+# Backend API and async non-blocking tests (in-process via TestClient / ASGITransport)
+pytest tests/test_backend_api.py tests/test_performance.py
 
-# Performance test (requires backend running)
-cd tests && python test_performance.py
+# Frontend E2E & filtering tests (from the tests/ directory)
+npx playwright test
 ```
 
 ---
@@ -228,6 +238,7 @@ cd tests && python test_performance.py
 EcoShift/
 ├── backend/
 │   ├── api/
+│   │   ├── config.py            # Environment-backed settings
 │   │   ├── main.py              # FastAPI app, endpoints, cache, background tasks
 │   │   └── alerting.py          # Threshold evaluation
 │   ├── data/
@@ -240,15 +251,17 @@ EcoShift/
 │   ├── src/
 │   │   ├── App.jsx              # Layout, routing, alert evaluation
 │   │   ├── main.jsx             # React entry point
-│   │   ├── index.css            # Full stylesheet (dark theme)
+│   │   ├── index.css            # Full stylesheet (dark theme, responsive)
 │   │   ├── api/useData.js       # Data-fetching hook
 │   │   ├── components/          # UI components
-│   │   └── context/             # Settings context (localStorage)
+│   │   └── context/             # Settings context (localStorage) + helpers
 │   ├── package.json
 │   └── vite.config.js
 ├── tests/
-│   ├── e2e_frontend.spec.js     # Playwright E2E
+│   ├── test_backend_api.py      # Backend API, CSV, ML, and ingest pytest suite
 │   ├── test_performance.py      # Async non-blocking test
+│   ├── e2e_frontend.spec.js     # Playwright E2E
+│   ├── test_filtering.spec.js   # Playwright filtering & attribution spec
 │   └── playwright.config.js
 ├── render.yaml                  # Render deployment config reference
 ├── netlify.toml                 # Netlify build config (base/command/publish)
