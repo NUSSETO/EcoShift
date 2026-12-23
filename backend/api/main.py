@@ -10,7 +10,8 @@ Endpoints:
 Background tasks:
     - Startup refresh when the newest observation is older than the stale limit
     - Hourly data refresh (NESO + Carbon Intensity re-ingestion)
-    - Model retraining every 168 hourly refresh cycles, or when data advances by more than a week
+    - Model retraining every 168 hourly refresh cycles, when data advances by more than a week, or when
+      there is no model this version can use
 """
 
 import asyncio
@@ -63,6 +64,7 @@ _forecast_cache = {
     "data": {}         # type: dict[str, dict]
 }
 _CACHE_MAX_ENTRIES = 20  # maximum number of cached responses before LRU eviction
+_cache_generation = 0  # goes up with every clear, so a slower request cannot put old data back
 
 _refresh_count = 0
 _last_refresh_at = None   # ISO timestamp of last successful refresh
@@ -80,8 +82,15 @@ def get_forecaster():
         return forecaster
 
 
+def model_needs_training() -> bool:
+    """True when there is no model file, or only one this version cannot use."""
+    return getattr(get_forecaster(), "artifact", None) is None
+
+
 def clear_forecast_cache():
+    global _cache_generation
     with _cache_lock:
+        _cache_generation += 1
         _forecast_cache["timestamps"].clear()
         _forecast_cache["data"].clear()
 
@@ -186,7 +195,7 @@ async def perform_data_refresh() -> bool:
             if previous_latest is not None and new_latest is not None:
                 advanced_enough = (new_latest - previous_latest) > timedelta(days=RETRAIN_ADVANCE_DAYS)
             weekly = _refresh_count % RETRAIN_INTERVAL_REFRESHES == 0
-            if advanced_enough or weekly:
+            if advanced_enough or weekly or model_needs_training():
                 logger.info("Retraining ML model...")
                 trained = await run_subprocess("ml/train_model.py", backend_dir)
                 if trained:
@@ -209,8 +218,8 @@ async def perform_data_refresh() -> bool:
 async def refresh_data_periodically():
     # Free hosts sleep when idle and wake with build-time files, so a stale
     # snapshot must be refreshed immediately instead of waiting one hour.
-    if data_is_stale():
-        logger.info("Newest observation is stale; refreshing immediately.")
+    if data_is_stale() or model_needs_training():
+        logger.info("Newest observation or the model is out of date; refreshing immediately.")
         ok = await perform_data_refresh()
         next_delay = _refresh_interval_seconds() if ok else _refresh_retry_seconds()
     else:
@@ -314,6 +323,28 @@ def health(request: Request):
         "model_metrics": metrics
     }
 
+def _forecast_accuracy_payload(model) -> Optional[dict]:
+    """24-hour backtest numbers of the forecast being served, or None.
+
+    They come with the model itself. The metrics file is on GitHub and the model
+    file is not, so after an update the two can describe different models.
+    """
+    artifact = getattr(model, "artifact", None) or {}
+    metrics = artifact.get("metrics") or {}
+    payload = {}
+    for key in ("energy", "carbon"):
+        block = metrics.get(key) or {}
+        usable = all(_is_finite_number(block.get(field)) for field in ("mae", "baseline_mae"))
+        payload[key] = {
+            field: block[field] for field in ("mae", "baseline_mae", "method")
+        } if usable else None
+    if not any(payload.values()):
+        return None
+    for field in ("horizon_hours", "backtest_starts", "backtest_days"):
+        payload[field] = metrics.get(field)
+    return payload
+
+
 def _get_timeseries_data(range: str = "24H") -> dict:
     """
     Core timeseries computation with thread-safe TTL cache.
@@ -331,6 +362,7 @@ def _get_timeseries_data(range: str = "24H") -> dict:
     with _cache_lock:
         cached_timestamp = _forecast_cache["timestamps"].get(range, 0)
         cached_data = _forecast_cache["data"].get(range)
+        generation = _cache_generation
         if cached_data is not None and (current_time - cached_timestamp) < cache_ttl:
             return cached_data
 
@@ -363,8 +395,9 @@ def _get_timeseries_data(range: str = "24H") -> dict:
 
     df_display = df_all[df_all['timestamp'] >= start_time].copy()
 
-    # ML always uses last 48h for reliable lag features
-    df_for_ml = df_all[df_all['timestamp'] >= (last_timestamp - timedelta(hours=48))].copy()
+    # Seasonal features need a week of history; the plain fallback compares its two
+    # methods over a week as well, and each of those days needs the week before it.
+    df_for_ml = df_all[df_all['timestamp'] >= (last_timestamp - timedelta(days=16))].copy()
 
     model = get_forecaster()
     if not model:
@@ -427,8 +460,12 @@ def _get_timeseries_data(range: str = "24H") -> dict:
             forecast_data["active_alerts"] = []
         forecast_data["active_alerts"].extend(realtime_alerts)
 
+    forecast_data.setdefault("metadata", {})["forecast_accuracy"] = _forecast_accuracy_payload(model)
+
     # Evict oldest cache entry if at capacity (LRU eviction) under lock
     with _cache_lock:
+        if generation != _cache_generation:
+            return forecast_data
         if len(_forecast_cache["data"]) >= _CACHE_MAX_ENTRIES and range not in _forecast_cache["data"]:
             oldest_key = min(_forecast_cache["timestamps"], key=_forecast_cache["timestamps"].get)
             del _forecast_cache["data"][oldest_key]

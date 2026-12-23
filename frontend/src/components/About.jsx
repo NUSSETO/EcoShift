@@ -32,7 +32,7 @@ export default function About() {
         </p>
         <ul className="about-feature-list">
           <li><strong>Grid-derived site telemetry</strong> — Hourly energy draw (kWh) and carbon emissions (kgCO₂) derived from UK public APIs (NESO actuals typically lag 24–28 hours; 24H, 7D, and MTD windows are anchored to the latest recorded observation).</li>
-          <li><strong>24-hour ML forecast</strong> — An XGBoost model predicts 24 hours ahead from the latest actual reading, anchored with linearly decaying bias correction.</li>
+          <li><strong>24-hour forecast</strong> — Each future hour uses only readings known at the latest observation. Training compares an XGBoost model with two plain baselines (same hour yesterday, and same hour one week ago) and serves the method with the lowest recent 24-hour error, separately for energy and carbon.</li>
           <li><strong>Configurable alerts</strong> — Set your own thresholds; breach notifications appear instantly when actuals exceed limits within the last 24 hours of observed data.</li>
           <li><strong>CSV exports</strong> — Download timeseries, daily summaries, forecast-only, or alert history reports in UTC and base units (kWh, kgCO₂).</li>
         </ul>
@@ -81,7 +81,7 @@ export default function About() {
             <Cpu size={16} className="about-metric-icon" aria-hidden="true" />
             <div>
               <strong>ML Forecast</strong>
-              <span>A 24-hour-ahead prediction from an XGBoost model trained on historical patterns (hour-of-day, day-of-week, lag features, rolling averages). Forecast lines are dashed on the chart.</span>
+              <span>A 24-hour-ahead prediction built from values known at the forecast start: same hour yesterday, same hour last week, the last reading, the last-day average, hour, and day of week. The chart shows the method that won a recent rolling backtest. Forecast lines are dashed.</span>
             </div>
           </div>
         </div>

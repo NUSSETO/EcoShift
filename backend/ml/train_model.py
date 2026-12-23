@@ -1,176 +1,327 @@
 """
-XGBoost model training pipeline for EcoShift energy and carbon forecasting.
+Train a 24-hour-ahead energy and carbon forecast.
 
-Reads historical_data.parquet, engineers 17 features (temporal + lag + rolling),
-trains a MultiOutputRegressor(XGBRegressor) to predict both energy_draw and
-carbon_emissions simultaneously, and saves the artifact as forecaster.pkl.
-
-Features (17):
-    Temporal: hour, dayofweek, month
-    Lag:      1h, 6h, 24h, 48h  (x2 metrics = 8)
-    Rolling:  6h, 12h, 24h mean  (x2 metrics = 6)
+Features come from features.py and use only observations known at each
+forecast start. A rolling-origin backtest then picks, separately for energy
+and carbon, the method with the lowest 24-hour MAE among XGBoost, same hour
+yesterday, and same hour one week ago.
 """
 
-import os
-import sys
 import json
 import logging
+import os
+import sys
 import tempfile
 from datetime import datetime, timezone
-import pandas as pd
-import numpy as np
 from pathlib import Path
-from sklearn.model_selection import train_test_split
-from sklearn.metrics import mean_absolute_error, mean_squared_error, r2_score
-from sklearn.multioutput import MultiOutputRegressor
-from xgboost import XGBRegressor
-import joblib
 
-# Set up logging
-logging.basicConfig(level=logging.INFO, format='%(asctime)s %(levelname)s %(name)s: %(message)s')
+import joblib
+import numpy as np
+import pandas as pd
+from sklearn.metrics import mean_absolute_error, mean_squared_error, r2_score
+from xgboost import XGBRegressor
+
+_ML_DIR = Path(__file__).resolve().parent
+if str(_ML_DIR) not in sys.path:
+    sys.path.insert(0, str(_ML_DIR))
+
+from features import (
+    FEATURE_COLUMNS,
+    HORIZON_HOURS,
+    METHOD_WEEK_AGO,
+    METHOD_XGBOOST,
+    METHOD_YESTERDAY,
+    WEEK_HOURS,
+    build_training_table,
+    feature_frame,
+    prepare_hourly,
+    week_ago_forecast,
+    yesterday_forecast,
+)
+
+logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
 logger = logging.getLogger(__name__)
 
-def main():
-    base_dir = Path(__file__).parent
-    data_file = base_dir.parent / "data" / "historical_data.parquet"
+ARTIFACT_VERSION = 2
+BACKTEST_STEP_HOURS = 12
+MIN_BACKTEST_DAYS = 7
+TARGET_BACKTEST_DAYS = 14
 
-    logger.info(f"Loading data from {data_file}...")
-    if not data_file.exists():
-        logger.error(f"Data file not found at {data_file}. Please run data ingest first.")
-        sys.exit(1)
-        
-    df = pd.read_parquet(data_file)
 
-    df = df.reset_index()
-    time_col = 'timestamp' if 'timestamp' in df.columns else df.columns[0]
-    df['datetime'] = pd.to_datetime(df[time_col], utc=True, errors='coerce')
-    df = df.dropna(subset=['datetime']).sort_values('datetime').drop_duplicates(subset=['datetime'], keep='last')
-
-    # Reindex to a regular 1-hour UTC grid before shifting so lag/rolling
-    # features reflect exact elapsed hours rather than row counts across gaps.
-    df = df.set_index('datetime').asfreq('1h').reset_index()
-
-    df['energy_draw']     = df['energy_draw_kwh']
-    df['carbon_emissions'] = df['carbon_emissions_kg']
-
-    # ── Time features ──────────────────────────────────────────────────────
-    df['hour']       = df['datetime'].dt.hour
-    df['dayofweek']  = df['datetime'].dt.dayofweek
-    df['month']      = df['datetime'].dt.month
-
-    # ── Lag features (shifted so we only use past values) ──────────────────
-    # 24h lag — same hour yesterday (primary predictor)
-    df['lag_24_energy'] = df['energy_draw'].shift(24)
-    df['lag_24_carbon'] = df['carbon_emissions'].shift(24)
-    # 48h lag — same hour 2 days ago (captures weekly/multi-day patterns)
-    df['lag_48_energy'] = df['energy_draw'].shift(48)
-    df['lag_48_carbon'] = df['carbon_emissions'].shift(48)
-    # 1h lag — immediate prior value (captures short-term momentum)
-    df['lag_1_energy']  = df['energy_draw'].shift(1)
-    df['lag_1_carbon']  = df['carbon_emissions'].shift(1)
-    # 6h lag — intraday context
-    df['lag_6_energy']  = df['energy_draw'].shift(6)
-    df['lag_6_carbon']  = df['carbon_emissions'].shift(6)
-
-    # ── Rolling mean features (built on lagged values to avoid leakage) ────
-    df['rolling_24_energy'] = df['lag_24_energy'].rolling(window=24).mean()
-    df['rolling_24_carbon'] = df['lag_24_carbon'].rolling(window=24).mean()
-    df['rolling_6_energy']  = df['lag_1_energy'].rolling(window=6).mean()
-    df['rolling_6_carbon']  = df['lag_1_carbon'].rolling(window=6).mean()
-    df['rolling_12_energy'] = df['lag_1_energy'].rolling(window=12).mean()
-    df['rolling_12_carbon'] = df['lag_1_carbon'].rolling(window=12).mean()
-
-    df_clean = df.dropna().copy()
-    if len(df_clean) < 10:
-        logger.error(f"Insufficient training rows after lag feature engineering ({len(df_clean)} rows).")
-        sys.exit(1)
-
-    features = [
-        'hour', 'dayofweek', 'month',
-        'lag_1_energy',  'lag_1_carbon',
-        'lag_6_energy',  'lag_6_carbon',
-        'lag_24_energy', 'lag_24_carbon',
-        'lag_48_energy', 'lag_48_carbon',
-        'rolling_6_energy',  'rolling_6_carbon',
-        'rolling_12_energy', 'rolling_12_carbon',
-        'rolling_24_energy', 'rolling_24_carbon',
-    ]
-    targets = ['energy_draw', 'carbon_emissions']
-
-    X = df_clean[features]
-    y = df_clean[targets]
-
-    X_train, X_test, y_train, y_test = train_test_split(X, y, test_size=0.1, shuffle=False)
-
-    logger.info("Training XGBoost MultiOutput model with enriched features...")
-    model = MultiOutputRegressor(
-        XGBRegressor(
-            n_estimators=300,
-            max_depth=6,
-            learning_rate=0.05,
-            subsample=0.8,
-            colsample_bytree=0.8,
-            min_child_weight=3,
-            random_state=42,
-            n_jobs=-1,
-        )
+def _xgb_model() -> XGBRegressor:
+    return XGBRegressor(
+        n_estimators=200,
+        max_depth=4,
+        learning_rate=0.05,
+        subsample=0.8,
+        colsample_bytree=0.8,
+        random_state=42,
+        # Training runs beside the web server, so leave it half of the processor.
+        n_jobs=max(1, (os.cpu_count() or 2) // 2),
     )
-    model.fit(X_train, y_train)
 
-    y_pred = model.predict(X_test)
 
-    mae_energy  = float(mean_absolute_error(y_test['energy_draw'],     y_pred[:, 0]))
-    rmse_energy = float(np.sqrt(mean_squared_error(y_test['energy_draw'],  y_pred[:, 0])))
-    r2_energy   = float(r2_score(y_test['energy_draw'], y_pred[:, 0]))
-    
-    mae_carbon  = float(mean_absolute_error(y_test['carbon_emissions'], y_pred[:, 1]))
-    rmse_carbon = float(np.sqrt(mean_squared_error(y_test['carbon_emissions'], y_pred[:, 1])))
-    r2_carbon   = float(r2_score(y_test['carbon_emissions'], y_pred[:, 1]))
+def _fit_metric_model(table: pd.DataFrame, target_col: str):
+    usable = table[np.isfinite(table[target_col].to_numpy(dtype=float))]
+    if len(usable) < 24:
+        return None
+    model = _xgb_model()
+    model.fit(usable[FEATURE_COLUMNS], usable[target_col].to_numpy(dtype=float))
+    return model
 
-    logger.info("Model Training Complete.")
-    logger.info(f"Energy Draw      — MAE: {mae_energy:.2f} kWh,   RMSE: {rmse_energy:.2f} kWh,   R²: {r2_energy:.4f}")
-    logger.info(f"Carbon Emissions — MAE: {mae_carbon:.2f} kgCO2, RMSE: {rmse_carbon:.2f} kgCO2, R²: {r2_carbon:.4f}")
 
-    # Save metrics
+def _safe_r2(y_true: np.ndarray, y_pred: np.ndarray) -> float:
+    if len(y_true) < 2 or np.allclose(y_true, y_true[0]):
+        return 0.0
+    return float(r2_score(y_true, y_pred))
+
+
+def _score(y_true: list, y_pred: list) -> dict:
+    actual = np.asarray(y_true, dtype=float)
+    pred = np.asarray(y_pred, dtype=float)
+    mask = np.isfinite(actual) & np.isfinite(pred)
+    actual = actual[mask]
+    pred = pred[mask]
+    if len(actual) == 0:
+        return {"mae": float("nan"), "rmse": float("nan"), "r2": float("nan"), "n": 0}
+    return {
+        "mae": float(mean_absolute_error(actual, pred)),
+        "rmse": float(np.sqrt(mean_squared_error(actual, pred))),
+        "r2": _safe_r2(actual, pred),
+        "n": int(len(actual)),
+    }
+
+
+def _choose_method(scores: dict) -> str:
+    ranked = []
+    hours = max(stats["n"] for stats in scores.values())
+    for method, stats in scores.items():
+        mae = stats.get("mae")
+        if mae is None or not np.isfinite(mae):
+            continue
+        if stats["n"] < hours:  # not judged on the same hours as the others
+            continue
+        ranked.append((mae, method))
+    if not ranked:
+        return METHOD_YESTERDAY
+    ranked.sort(key=lambda item: (item[0], item[1] != METHOD_YESTERDAY, item[1]))
+    return ranked[0][1]
+
+
+def _backtest_starts(hourly: pd.DataFrame) -> list:
+    last = hourly.index.max()
+    # A week of lags, plus a day of targets to train on
+    first_possible = hourly.index.min() + pd.Timedelta(hours=WEEK_HOURS + HORIZON_HOURS)
+    last_start = last - pd.Timedelta(hours=HORIZON_HOURS)
+    available_days = max(0, int((last_start - first_possible).total_seconds() // 86400))
+    days = min(TARGET_BACKTEST_DAYS, available_days)
+    if days < MIN_BACKTEST_DAYS:
+        days = available_days
+    window_start = last_start - pd.Timedelta(days=days)
+    window_start = max(window_start, first_possible)
+
+    starts = []
+    t = window_start
+    while t <= last_start:
+        starts.append(t)
+        t += pd.Timedelta(hours=BACKTEST_STEP_HOURS)
+    return starts
+
+
+def _predict_methods(hourly, origin, energy_model, carbon_model):
+    features = feature_frame(hourly, origin)
+    untrained = np.full(HORIZON_HOURS, np.nan)
+    energy_xgb = (
+        energy_model.predict(features[FEATURE_COLUMNS]) if energy_model is not None else untrained
+    )
+    carbon_xgb = (
+        carbon_model.predict(features[FEATURE_COLUMNS]) if carbon_model is not None else untrained
+    )
+    return {
+        "energy_draw": {
+            METHOD_XGBOOST: np.asarray(energy_xgb, dtype=float),
+            METHOD_YESTERDAY: yesterday_forecast(hourly, origin, "energy_draw"),
+            METHOD_WEEK_AGO: week_ago_forecast(hourly, origin, "energy_draw"),
+        },
+        "carbon_emissions": {
+            METHOD_XGBOOST: np.asarray(carbon_xgb, dtype=float),
+            METHOD_YESTERDAY: yesterday_forecast(hourly, origin, "carbon_emissions"),
+            METHOD_WEEK_AGO: week_ago_forecast(hourly, origin, "carbon_emissions"),
+        },
+    }
+
+
+def run_backtest(hourly: pd.DataFrame, table: pd.DataFrame) -> dict:
+    starts = _backtest_starts(hourly)
+    if len(starts) < 2:
+        raise RuntimeError("Not enough history for a rolling-origin backtest.")
+
+    collected = {
+        "energy_draw": {METHOD_XGBOOST: ([], []), METHOD_YESTERDAY: ([], []), METHOD_WEEK_AGO: ([], [])},
+        "carbon_emissions": {METHOD_XGBOOST: ([], []), METHOD_YESTERDAY: ([], []), METHOD_WEEK_AGO: ([], [])},
+    }
+
+    for i, origin in enumerate(starts, start=1):
+        train_rows = table[table["target_time"] <= origin]
+        energy_model = _fit_metric_model(train_rows, "energy_draw")
+        carbon_model = _fit_metric_model(train_rows, "carbon_emissions")
+        preds = _predict_methods(hourly, origin, energy_model, carbon_model)
+        logger.info("Backtest start %d/%d at %s", i, len(starts), origin)
+
+        for h in range(1, HORIZON_HOURS + 1):
+            target = origin + pd.Timedelta(hours=h)
+            for metric in ("energy_draw", "carbon_emissions"):
+                actual = hourly.at[target, metric] if target in hourly.index else np.nan
+                if not np.isfinite(actual):
+                    continue
+                for method, values in preds[metric].items():
+                    collected[metric][method][0].append(float(actual))
+                    collected[metric][method][1].append(float(values[h - 1]))
+
+    summary = {"starts": starts, "metrics": {}}
+    for metric, key in (("energy_draw", "energy"), ("carbon_emissions", "carbon")):
+        method_scores = {
+            method: _score(pair[0], pair[1]) for method, pair in collected[metric].items()
+        }
+        chosen = _choose_method(method_scores)
+        summary["metrics"][key] = {
+            "method": chosen,
+            "scores": method_scores,
+            "chosen": method_scores[chosen],
+            "baseline_mae": method_scores[METHOD_YESTERDAY]["mae"],
+        }
+        logger.info(
+            "%s backtest MAE: xgboost=%.2f yesterday=%.2f week_ago=%.2f -> %s",
+            key,
+            method_scores[METHOD_XGBOOST]["mae"],
+            method_scores[METHOD_YESTERDAY]["mae"],
+            method_scores[METHOD_WEEK_AGO]["mae"],
+            chosen,
+        )
+    return summary
+
+
+def _without_nan(value):
+    """NaN is not valid JSON: a metric nobody could score becomes null."""
+    if isinstance(value, dict):
+        return {key: _without_nan(item) for key, item in value.items()}
+    if isinstance(value, float) and not np.isfinite(value):
+        return None
+    return value
+
+
+def _atomic_write_json(path: Path, payload: dict) -> None:
+    fd, tmp_name = tempfile.mkstemp(dir=path.parent, suffix=".json.tmp")
+    os.close(fd)
+    try:
+        with open(tmp_name, "w") as handle:
+            json.dump(payload, handle, indent=2, allow_nan=False)
+        os.chmod(tmp_name, 0o644)
+        os.replace(tmp_name, path)
+    except Exception:
+        if os.path.exists(tmp_name):
+            os.remove(tmp_name)
+        raise
+
+
+def _atomic_write_model(path: Path, payload: dict) -> None:
+    fd, tmp_name = tempfile.mkstemp(dir=path.parent, suffix=".pkl.tmp")
+    os.close(fd)
+    try:
+        joblib.dump(payload, tmp_name)
+        os.chmod(tmp_name, 0o644)
+        os.replace(tmp_name, path)
+    except Exception:
+        if os.path.exists(tmp_name):
+            os.remove(tmp_name)
+        raise
+
+
+def main():
+    data_file = _ML_DIR.parent / "data" / "historical_data.parquet"
+    logger.info("Loading data from %s...", data_file)
+    if not data_file.exists():
+        logger.error("Data file not found at %s. Please run data ingest first.", data_file)
+        sys.exit(1)
+
+    hourly = prepare_hourly(pd.read_parquet(data_file))
+    if hourly.empty or hourly["energy_draw"].notna().sum() <= WEEK_HOURS + 3 * HORIZON_HOURS:
+        logger.error("Insufficient hourly history to train a 24-hour forecast.")
+        sys.exit(1)
+
+    logger.info("Building shared 24-hour-ahead training rows...")
+    table = build_training_table(hourly)
+    if table.empty:
+        logger.error("No training rows after feature engineering.")
+        sys.exit(1)
+
+    logger.info("Running rolling-origin backtest...")
+    backtest = run_backtest(hourly, table)
+
+    energy_method = backtest["metrics"]["energy"]["method"]
+    carbon_method = backtest["metrics"]["carbon"]["method"]
+    energy_model = _fit_metric_model(table, "energy_draw") if energy_method == METHOD_XGBOOST else None
+    carbon_model = _fit_metric_model(table, "carbon_emissions") if carbon_method == METHOD_XGBOOST else None
+
+    starts = backtest["starts"]
+    backtest_days = max(1, int((starts[-1] - starts[0]).total_seconds() // 86400))
     metrics = {
         "timestamp": datetime.now(timezone.utc).isoformat(),
+        "horizon_hours": HORIZON_HOURS,
+        "backtest_starts": len(starts),
+        "backtest_days": backtest_days,
         "energy": {
-            "mae": mae_energy,
-            "rmse": rmse_energy,
-            "r2": r2_energy
+            "mae": backtest["metrics"]["energy"]["chosen"]["mae"],
+            "rmse": backtest["metrics"]["energy"]["chosen"]["rmse"],
+            "r2": backtest["metrics"]["energy"]["chosen"]["r2"],
+            "method": energy_method,
+            "baseline_mae": backtest["metrics"]["energy"]["baseline_mae"],
         },
         "carbon": {
-            "mae": mae_carbon,
-            "rmse": rmse_carbon,
-            "r2": r2_carbon
-        }
+            "mae": backtest["metrics"]["carbon"]["chosen"]["mae"],
+            "rmse": backtest["metrics"]["carbon"]["chosen"]["rmse"],
+            "r2": backtest["metrics"]["carbon"]["chosen"]["r2"],
+            "method": carbon_method,
+            "baseline_mae": backtest["metrics"]["carbon"]["baseline_mae"],
+        },
+        "backtest_table": {
+            "energy": {
+                method: backtest["metrics"]["energy"]["scores"][method]["mae"]
+                for method in (METHOD_XGBOOST, METHOD_YESTERDAY, METHOD_WEEK_AGO)
+            },
+            "carbon": {
+                method: backtest["metrics"]["carbon"]["scores"][method]["mae"]
+                for method in (METHOD_XGBOOST, METHOD_YESTERDAY, METHOD_WEEK_AGO)
+            },
+        },
     }
-    metrics_file = base_dir / 'model_metrics.json'
-    fd, tmp_metrics = tempfile.mkstemp(dir=base_dir, suffix=".json.tmp")
-    os.close(fd)
-    try:
-        with open(tmp_metrics, 'w') as f:
-            json.dump(metrics, f, indent=2)
-        os.chmod(tmp_metrics, 0o644)
-        os.replace(tmp_metrics, metrics_file)
-    except Exception:
-        if os.path.exists(tmp_metrics):
-            os.remove(tmp_metrics)
-        raise
-    logger.info(f"Saved model metrics to {metrics_file.name}")
 
-    model_file = base_dir / 'forecaster.pkl'
-    fd, tmp_model = tempfile.mkstemp(dir=base_dir, suffix=".pkl.tmp")
-    os.close(fd)
-    try:
-        joblib.dump(model, tmp_model)
-        os.chmod(tmp_model, 0o644)
-        os.replace(tmp_model, model_file)
-    except Exception:
-        if os.path.exists(tmp_model):
-            os.remove(tmp_model)
-        raise
-    logger.info(f"Saved model artifact to {model_file.name}")
+    metrics = _without_nan(metrics)
+    artifact = {
+        "version": ARTIFACT_VERSION,
+        "metrics": metrics,
+        "feature_columns": FEATURE_COLUMNS,
+        "horizon_hours": HORIZON_HOURS,
+        "energy_method": energy_method,
+        "carbon_method": carbon_method,
+        "energy_model": energy_model,
+        "carbon_model": carbon_model,
+    }
+
+    metrics_file = _ML_DIR / "model_metrics.json"
+    model_file = _ML_DIR / "forecaster.pkl"
+    _atomic_write_model(model_file, artifact)
+    _atomic_write_json(metrics_file, metrics)
+    logger.info("Saved honest 24-hour metrics to %s", metrics_file.name)
+    logger.info("Saved model artifact to %s", model_file.name)
+    logger.info(
+        "Chosen methods: energy=%s (MAE %s), carbon=%s (MAE %s)",
+        energy_method,
+        metrics["energy"]["mae"],
+        carbon_method,
+        metrics["carbon"]["mae"],
+    )
+
 
 if __name__ == "__main__":
     main()

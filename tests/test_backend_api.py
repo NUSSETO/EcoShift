@@ -409,6 +409,7 @@ def test_cache_thread_safety():
 def test_lifespan_starts_and_cancels_refresh_task(monkeypatch):
     monkeypatch.setattr(settings, "disable_background_refresh", False)
     monkeypatch.setattr(api_main, "data_is_stale", lambda now=None: False)
+    monkeypatch.setattr(api_main, "model_needs_training", lambda: False)
 
     async def fake_run_subprocess(script, _backend_dir, timeout=600.0):
         raise AssertionError(f"lifespan test must not run {script}")
@@ -488,6 +489,7 @@ async def test_run_subprocess_timeout_terminates_process(tmp_path):
 async def test_refresh_clears_cache_after_retrain(monkeypatch):
     clear_forecast_cache()
     monkeypatch.setattr(api_main, "data_is_stale", lambda now=None: False)
+    monkeypatch.setattr(api_main, "model_needs_training", lambda: False)
     monkeypatch.setattr(
         api_main, "_refresh_count", api_main.RETRAIN_INTERVAL_REFRESHES - 1
     )  # next cycle hits RETRAIN_INTERVAL_REFRESHES (168 = weekly) -> triggers retrain
@@ -702,6 +704,7 @@ async def test_stale_startup_refreshes_immediately_without_waiting(monkeypatch):
 @pytest.mark.asyncio
 async def test_fresh_startup_waits_before_first_refresh(monkeypatch):
     monkeypatch.setattr(api_main, "data_is_stale", lambda now=None: False)
+    monkeypatch.setattr(api_main, "model_needs_training", lambda: False)
     refresh_calls = []
 
     async def fake_refresh():

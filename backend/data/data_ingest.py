@@ -158,10 +158,11 @@ def fetch_neso_demand(limit=500):
     return df_neso
 
 def calculate_fetch_limit(now: Optional[datetime] = None):
-    """Fetch enough records to cover max(7 days, month-to-date) plus NESO lag and DST buffer."""
+    """Fetch about 8 weeks of half-hourly records, and at least month-to-date."""
     if now is None:
         now = datetime.now(timezone.utc)
-    days_needed = max(7, now.day)
+    # 8 weeks gives the weekly lag features more history than a single month.
+    days_needed = max(56, now.day)
     if now.day <= 3:
         # NESO lags 24-28h, so early in a month the latest actual can still be in the previous month
         prev_month_days = (now.replace(day=1) - timedelta(days=1)).day

@@ -4,7 +4,7 @@
 
 **Runs on your own computer:** `./run.sh` opens it at http://127.0.0.1:8000
 
-EcoShift monitors UK national electricity grid demand and carbon intensity in real time. It pairs live government data with a 24-hour XGBoost ML forecast, configurable threshold alerts, and downloadable CSV reports — all presented through a dark-themed React dashboard.
+EcoShift monitors UK national electricity grid demand and carbon intensity in real time. It pairs live government data with a 24-hour forecast, configurable threshold alerts, and downloadable CSV reports — all presented through a dark-themed React dashboard.
 
 ---
 
@@ -36,8 +36,9 @@ backend/           Python 3.11 — FastAPI
   data/
     data_ingest.py     NESO + Carbon Intensity API fetch -> Parquet
   ml/
-    train_model.py     XGBoost MultiOutput training (17 features)
-    ml_forecast.py     Inference + level-correction bias anchoring
+    features.py        Shared 24-hour-ahead features (known at forecast start)
+    train_model.py     Rolling-origin backtest and method selection
+    ml_forecast.py     24-hour inference using the chosen method
 ```
 
 ### Data Flow
@@ -65,7 +66,7 @@ Carbon Intensity API -----+                              |
 | Method | Path | Description |
 |--------|------|-------------|
 | `GET` | `/health` | Service readiness check (data + model status) |
-| `GET` | `/api/v1/metrics/timeseries?range=24H\|7D\|MTD` | Timeseries JSON — actuals + 24h ML forecast + alerts |
+| `GET` | `/api/v1/metrics/timeseries?range=24H\|7D\|MTD` | Timeseries JSON — actuals + 24h forecast + alerts |
 | `GET` | `/api/v1/metrics/report?type=...&range=...` | CSV download (types: `timeseries`, `summary`, `forecast`, `alerts`) |
 
 ### Timeseries Response Schema
@@ -108,13 +109,16 @@ Carbon Intensity API -----+                              |
 
 ---
 
-## ML Forecast
+## 24-hour Forecast
 
-- **Model**: `MultiOutputRegressor(XGBRegressor)` — predicts both energy and carbon simultaneously.
-- **Features (17)**: `hour`, `dayofweek`, `month`, lag features at 1/6/24/48h for both metrics, rolling means at 6/12/24h windows.
-- **Hyperparameters**: 300 estimators, max depth 6, learning rate 0.05, subsample 0.8, colsample 0.8.
-- **Bias correction**: After inference, a linearly decaying offset anchors h=0 prediction to the latest actual value (100% correction at h=0, 0% at h=24).
-- **Retraining**: Automatic — every 168 hourly background refreshes (~weekly), and whenever a refresh moves the newest observation forward by more than 7 days.
+- **Honest horizon**: Every input for hour *h* is known at the forecast start. Training and serving share one feature function in `backend/ml/features.py`.
+- **Features**: hour, day of week, month, horizon *h*, last observed value, last-24-hour mean, same hour yesterday, same hour two days ago, and same hour one week ago.
+- **Model**: a separate `XGBRegressor` for energy and for carbon (200 trees, max depth 4, learning rate 0.05).
+- **Method choice**: a rolling-origin backtest over the most recent days (at least 7 when the data allows) refits without using observations after each start. For energy and for carbon, the served method is the one with the lowest 24-hour MAE among XGBoost, same hour yesterday, and same hour one week ago. A method that loses is never served.
+- **Metrics**: `model_metrics.json` reports those 24-hour-ahead MAE / RMSE / R² values, plus `horizon_hours`, `backtest_starts`, the chosen `method`, and `baseline_mae` (same hour yesterday).
+- **Missing carbon**: hours without a carbon reading stay empty in the actuals. The forecast still runs from the last known carbon value and seasonal lags that exist.
+- **Old model files**: a pickle from the previous one-hour-ahead trainer is ignored. The app serves the better plain baseline and trains a new model right after it starts.
+- **Retraining**: Automatic — every 168 hourly background refreshes (~weekly), whenever a refresh moves the newest observation forward by more than 7 days, and when the model file is missing or from an older version.
 
 ---
 
@@ -236,7 +240,7 @@ Tests live in `/tests/` (pytest backend API + performance tests, and Playwright 
 
 ```bash
 # Backend API and async non-blocking tests (in-process via TestClient / ASGITransport)
-pytest tests/test_backend_api.py tests/test_performance.py
+pytest tests/test_backend_api.py tests/test_performance.py tests/test_forecast.py
 
 # Frontend E2E & filtering tests (from the tests/ directory)
 npx playwright test
@@ -256,8 +260,9 @@ EcoShift/
 │   ├── data/
 │   │   └── data_ingest.py       # NESO + Carbon Intensity -> Parquet
 │   ├── ml/
-│   │   ├── train_model.py       # XGBoost training pipeline
-│   │   └── ml_forecast.py       # Inference with bias correction
+│   │   ├── features.py          # Shared 24-hour-ahead features
+│   │   ├── train_model.py       # Backtest and method selection
+│   │   └── ml_forecast.py       # 24-hour inference
 │   └── requirements.txt
 ├── frontend/
 │   ├── src/
@@ -271,6 +276,7 @@ EcoShift/
 │   └── vite.config.js
 ├── tests/
 │   ├── test_backend_api.py      # Backend API, CSV, ML, and ingest pytest suite
+│   ├── test_forecast.py         # 24-hour forecast leakage, baselines, gaps, old models
 │   ├── test_performance.py      # Async non-blocking test
 │   ├── e2e_frontend.spec.js     # Playwright E2E
 │   ├── test_filtering.spec.js   # Playwright filtering & attribution spec

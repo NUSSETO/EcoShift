@@ -20,7 +20,7 @@ The data ingestion pipeline fetches live data from two UK government APIs, merge
 
 ## ETL Process (`backend/data/data_ingest.py`)
 
-1. **Extract**: Fetch data from both APIs. The fetch limit is calculated dynamically to cover `max(7 days, month-to-date)` (including the full previous month during the first 3 days of a month to account for NESO's 24-28h lag) plus a 2-day and DST buffer. Retries up to 3 times on failure.
+1. **Extract**: Fetch data from both APIs. The fetch limit is calculated dynamically to cover about 8 weeks, and at least month-to-date (including the full previous month during the first 3 days of a month to account for NESO's 24-28h lag), plus a 2-day and DST buffer. The Carbon Intensity API is queried in chunks of at most 14 days. Retries up to 3 times on failure. The 24H, 7D, and MTD views still show the same time ranges as before; the extra history is used by the forecast.
 2. **Transform**:
    - Convert GB settlement date/period (`Europe/London`) to UTC-aware timestamps
    - Left join with Carbon Intensity on UTC timestamp index (a carbon outage leaves only the carbon value empty)
