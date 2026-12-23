@@ -138,11 +138,10 @@ function prepareDailyData(daily) {
       });
     }
     const ym = row.date.slice(0, 7);
-    const monthNum = Number(row.date.slice(5, 7));
-    const yearStr = row.date.slice(0, 4);
     let tick = '';
     if (ym !== prevMonth) {
-      tick = monthNum === 1 ? `${yearStr}/1月` : `${monthNum}月`;
+      // No label for the last days of a month at the left edge: it would cover the next one.
+      if (Number(row.date.slice(8, 10)) <= 7) tick = `${Number(row.date.slice(5, 7))}月`;
       prevMonth = ym;
     }
     out.push({
@@ -371,7 +370,7 @@ export default function TaiwanView({ data, loading, error, retry, nowMs }) {
             <div className="tw-chart-body">
               {dailyData.length === 0 ? (
                 <div className="chart-empty" role="status">
-                  <p>尚無每日尖峰紀錄。</p>
+                  <p>{data?.refresh_in_progress ? '正在讀取…' : '尚無每日尖峰紀錄。'}</p>
                 </div>
               ) : (
                 <ResponsiveContainer width="100%" height="100%">
@@ -383,7 +382,7 @@ export default function TaiwanView({ data, loading, error, retry, nowMs }) {
                       tickFormatter={(d) => dailyTickMap.get(d) || ''}
                       stroke={colors.quiet}
                       tick={{ fill: colors.quiet, fontSize: 12 }}
-                      minTickGap={20}
+                      interval={0}
                       axisLine={false}
                     />
                     <YAxis

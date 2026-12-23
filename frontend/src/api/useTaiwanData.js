@@ -45,7 +45,8 @@ export function useTaiwanData(active = true) {
           hasDataRef.current = true;
           setError(null);
           failCountRef.current = 0;
-          fastPollRef.current = Boolean(jsonData?.refresh_in_progress && !jsonData?.latest);
+          // At the start the server answers with the last saved numbers while it fetches the new ones.
+          fastPollRef.current = Boolean(jsonData?.refresh_in_progress);
         }
       } catch (err) {
         if (err.name === 'AbortError') {
