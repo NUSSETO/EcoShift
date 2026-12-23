@@ -42,6 +42,7 @@ except ImportError:
     Limiter = None
 
 from api.config import settings
+from data import taiwan as taiwan_data
 from ml.ml_forecast import EnergyForecaster
 
 logger = logging.getLogger(__name__)
@@ -68,6 +69,7 @@ _last_refresh_at = None   # ISO timestamp of last successful refresh
 _last_refresh_error = None  # string description of last refresh error
 _refresh_in_progress = False
 _refresh_lock = asyncio.Lock()
+_taiwan_refresh_lock = asyncio.Lock()
 RETRAIN_AFTER_DAYS = 7
 
 
@@ -194,6 +196,23 @@ async def perform_data_refresh() -> bool:
             _refresh_in_progress = False
 
 
+async def perform_taiwan_refresh() -> bool:
+    """Refresh Taipower sources independently of Great Britain."""
+    if _taiwan_refresh_lock.locked():
+        logger.warning("Taiwan refresh already running; skipping overlapping request.")
+        return False
+
+    async with _taiwan_refresh_lock:
+        taiwan_data.store.set_refresh_in_progress(True)
+        try:
+            return await asyncio.to_thread(taiwan_data.refresh)
+        except Exception as e:
+            logger.exception("Taiwan background refresh failed: %s", e)
+            return False
+        finally:
+            taiwan_data.store.set_refresh_in_progress(False)
+
+
 async def refresh_data_periodically():
     # The first refresh comes at the start: the program is opened to see the newest numbers.
     while True:
@@ -201,20 +220,29 @@ async def refresh_data_periodically():
         await asyncio.sleep(_refresh_interval_seconds() if ok else _refresh_retry_seconds())
 
 
+async def refresh_taiwan_periodically():
+    while True:
+        ok = await perform_taiwan_refresh()
+        await asyncio.sleep(_refresh_interval_seconds() if ok else _refresh_retry_seconds())
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     refresh_task = None
+    taiwan_task = None
     if not settings.disable_background_refresh:
         refresh_task = asyncio.create_task(refresh_data_periodically())
+        taiwan_task = asyncio.create_task(refresh_taiwan_periodically())
     try:
         yield
     finally:
-        if refresh_task is not None:
-            refresh_task.cancel()
-            try:
-                await refresh_task
-            except asyncio.CancelledError:
-                pass
+        for task in (refresh_task, taiwan_task):
+            if task is not None:
+                task.cancel()
+                try:
+                    await task
+                except asyncio.CancelledError:
+                    pass
 
 
 class _NoLimiter:
@@ -290,8 +318,16 @@ def health(request: Request):
         "model_loaded": get_forecaster() is not None,
         "last_refresh_at": _last_refresh_at,
         "last_refresh_error": _last_refresh_error,
-        "model_metrics": metrics
+        "model_metrics": metrics,
+        "taiwan": taiwan_data.health_status(),
     }
+
+
+@app.get("/api/v1/taiwan")
+@limiter.limit("60/minute")
+def get_taiwan_metrics(request: Request):
+    """Returns latest Taiwan generation mix, Taipower forecast, 24h curve, and 12m daily peaks."""
+    return taiwan_data.get_payload()
 
 def _forecast_accuracy_payload(model) -> Optional[dict]:
     """24-hour backtest numbers of the forecast being served, or None.

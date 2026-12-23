@@ -53,6 +53,7 @@ test('one-page dashboard filters and sources', async ({ page }) => {
 
   await page.goto('/');
   await expect(page.getByRole('heading', { name: 'EcoShift' })).toBeVisible();
+  await page.getByRole('button', { name: '英國' }).click();
   await expect(page.getByText("Great Britain's electricity demand and CO2")).toBeVisible();
   await expect(page.getByRole('heading', { name: 'Demand now' })).toBeVisible();
   await expect(page.locator('.recharts-surface')).toBeVisible();
@@ -70,4 +71,37 @@ test('one-page dashboard filters and sources', async ({ page }) => {
   await page.getByText('Where the numbers come from').click();
   await expect(page.getByText('Elexon for the last day')).toBeVisible();
   await expect(page.getByText('Carbon Intensity API')).toBeVisible();
+});
+
+test('Taiwan opens first', async ({ page }) => {
+  const latest = Date.parse('2026-12-24T01:10:00+08:00');
+  const reading = (minutes, load) => ({ time: new Date(latest - minutes * 60000).toISOString(), load_gw: load });
+  const payload = {
+    latest: {
+      time: '2026-12-24T01:10:00+08:00', load_gw: 26, total_generation_gw: 26,
+      groups: [
+        { key: 'gas', label: '燃氣', gw: 20, share: 76.9 }, { key: 'wind', label: '風力', gw: 6, share: 23.1 },
+        { key: 'solar', label: '太陽能', gw: 0, share: 0 }, { key: 'nuclear', label: '核能', gw: 0, share: 0 },
+      ],
+    },
+    forecast: { peak_gw: 32.5, reserve_gw: 2.6, reserve_rate: 8, hour_range: '13:00-16:00' },
+    yesterday: { date: '2026-12-23', peak_gw: 32 },
+    readings_24h: [reading(0, 26)],
+    daily_history: [{ date: '2026-11-28', peak_gw: 30, reserve_rate: 20 }, { date: '2026-11-29', peak_gw: 31, reserve_rate: 21 }],
+    month_comparison: null,
+    problems: ['無法更新即時負載與尖峰預測。'],
+  };
+  await page.route('**/api/v1/taiwan', (route) => route.fulfill({ json: payload }));
+  await page.goto('/');
+  await expect(page.getByText('26.0 GW', { exact: true })).toBeVisible();
+  await expect(page.getByText('今天尖峰的 80%')).toBeVisible();
+  await expect(page.getByText('吃緊')).toBeVisible();
+  await expect(page.getByText('太陽能')).toBeVisible();
+  await expect(page.getByText('核能')).toHaveCount(0);
+  await expect(page.getByText('一個多小時後就有圖')).toBeVisible();
+  await expect(page.getByText('無法更新即時負載與尖峰預測。')).toBeVisible();
+
+  payload.readings_24h = [100, 80, 60, 40, 20, 0].map((minutes) => reading(minutes, 27));
+  await page.reload();
+  await expect(page.locator('.recharts-surface')).toHaveCount(2);
 });

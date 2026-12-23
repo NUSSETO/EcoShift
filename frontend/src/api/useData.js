@@ -1,6 +1,6 @@
 import { useState, useEffect, useRef } from 'react';
 
-export function useData(timeRange = '24H') {
+export function useData(timeRange = '24H', active = true) {
     const [data, setData] = useState(null);
     const [loading, setLoading] = useState(true);
     const [error, setError] = useState(null);
@@ -13,6 +13,8 @@ export function useData(timeRange = '24H') {
     const hasDataRef = useRef(false);
 
     useEffect(() => {
+        if (!active) return undefined;
+
         let isMounted = true;
         let abortController = null;
 
@@ -97,7 +99,7 @@ export function useData(timeRange = '24H') {
             if (abortController) abortController.abort();
             if (timeoutIdRef.current) clearTimeout(timeoutIdRef.current);
         };
-    }, [timeRange, retryToken]);
+    }, [timeRange, retryToken, active]);
 
     const retry = () => setRetryToken(t => t + 1);
 

@@ -1,6 +1,6 @@
 # EcoShift
 
-EcoShift shows Great Britain's electricity demand and CO2 on one page, with a 24-hour forecast. It runs on your own computer only.
+EcoShift shows Taiwan's and Great Britain's electricity demand on one page (switching between 台灣 and 英國). It runs on your own computer only.
 
 ## Start
 
@@ -38,6 +38,18 @@ The Carbon Intensity API has gaps of its own (for example 19 to 22 December 2026
 
 Files: `backend/data/demand.parquet` and `backend/ml/forecaster_gw.pkl`.
 
+## Taiwan
+
+The Taiwan tab opens first and uses public Taipower open data (no account needed), shown in Taiwan time:
+
+| Source | What | How often |
+|--------|------|-----------|
+| `d006001/001.json` | Net generation by unit (MW), grouped into 燃氣, 燃煤, 風力, 太陽能, 水力, 核能, 汽電共生, 儲能, 其他 (charging storage excluded) | Every 15 minutes |
+| `d006020/001.json` | Current load, Taipower's peak forecast for today, and yesterday's peak (in 萬瓩, converted to GW) | Every 15 minutes |
+| `d006005/001.csv` | Daily peak load and reserve rate since 1 January of last year | At most once a day |
+
+Every reading (time, load, and each generation group) is stored in `backend/data/taiwan.parquet`, one row per timestamp, so the 24-hour curve grows while the server runs. EcoShift does not compute its own forecast for Taiwan; today's peak and reserve rate come directly from Taipower.
+
 ## Forecast
 
 Each hour of the next 24 uses only readings known at the forecast start. A backtest over the last 14 days picks, for demand and for CO2, the method with the smallest average error among:
@@ -52,7 +64,8 @@ The model is trained again when it is a week old.
 
 | Path | Result |
 |------|--------|
-| `GET /health` | Data and model status |
+| `GET /health` | Data and model status (including Taiwan data age) |
+| `GET /api/v1/taiwan` | Latest Taiwan load, generation mix, Taipower peak forecast, 24h curve, and 12-month daily peaks |
 | `GET /api/v1/metrics/timeseries?range=24H\|7D\|MTD` | Hourly actuals and forecast. `energy_draw` is GW, `carbon_emissions` is tCO2/h |
 | `GET /api/v1/metrics/report?type=timeseries\|summary\|forecast&range=...` | CSV download |
 

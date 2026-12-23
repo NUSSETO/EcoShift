@@ -446,16 +446,23 @@ def test_lifespan_starts_and_cancels_refresh_task(monkeypatch):
     monkeypatch.setattr(settings, "disable_background_refresh", False)
     monkeypatch.setattr(api_main, "model_needs_training", lambda: False)
     started = []
+    taiwan_started = []
 
     async def fake_run_subprocess(script, _backend_dir, timeout=600.0):
         started.append(script)
         return True
 
+    async def fake_taiwan_refresh():
+        taiwan_started.append("taiwan")
+        return True
+
     monkeypatch.setattr(api_main, "run_subprocess", fake_run_subprocess)
+    monkeypatch.setattr(api_main, "perform_taiwan_refresh", fake_taiwan_refresh)
     with TestClient(app) as lifespan_client:
         resp = lifespan_client.get("/health")
         assert resp.status_code == 200
     assert started == ["data/data_ingest.py"]
+    assert taiwan_started == ["taiwan"]
 
 
 def test_cache_respects_ttl_setting(monkeypatch):

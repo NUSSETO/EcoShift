@@ -36,6 +36,7 @@ env/
 *.parquet
 *.pkl
 backend/data/demand.parquet
+backend/data/taiwan.parquet
 backend/ml/forecaster_gw.pkl
 
 # Test results

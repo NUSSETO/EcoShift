@@ -1,7 +1,10 @@
 import { useEffect, useRef, useState } from 'react';
 import { useData } from './api/useData';
+import { useTaiwanData } from './api/useTaiwanData';
 import Controls from './components/Controls';
 import OverlayChart from './components/OverlayChart';
+import TaiwanView from './components/TaiwanView';
+import { taiwanDataStatus } from './taiwanTime';
 import './index.css';
 
 const UK = 'Europe/London';
@@ -122,6 +125,28 @@ function accuracyLine(accuracy, metric) {
   return `On average the forecast is off by ${tonnes(block.mae)} tonnes per hour (last ${days} days). Repeating yesterday would be off by ${tonnes(block.baseline_mae)}.`;
 }
 
+function RegionSwitch({ region, setRegion }) {
+  return (
+    <div className="region-switch" role="group" aria-label="地區切換">
+      <button
+        type="button"
+        aria-pressed={region === 'TW'}
+        onClick={() => setRegion('TW')}
+      >
+        台灣
+      </button>
+      <span className="region-divider" aria-hidden="true" />
+      <button
+        type="button"
+        aria-pressed={region === 'GB'}
+        onClick={() => setRegion('GB')}
+      >
+        英國
+      </button>
+    </div>
+  );
+}
+
 function DownloadMenu({ timeRange, disabled }) {
   const [open, setOpen] = useState(false);
   const [failed, setFailed] = useState(false);
@@ -200,9 +225,11 @@ function DownloadMenu({ timeRange, disabled }) {
 }
 
 export default function App() {
+  const [region, setRegion] = useState('TW');
   const [timeRange, setTimeRange] = useState('24H');
   const [metric, setMetric] = useState('energy_draw');
-  const { data, dataRange, loading, error, retry } = useData(timeRange);
+  const tw = useTaiwanData(region === 'TW');
+  const gb = useData(timeRange, region === 'GB');
   const [nowMs, setNowMs] = useState(Date.now);
 
   useEffect(() => {
@@ -210,19 +237,40 @@ export default function App() {
     return () => clearInterval(timer);
   }, []);
 
-  if (loading && !data) {
-    return <p className="page-message">Loading...</p>;
-  }
+  if (region === 'TW') {
+    const twReadingTime = tw.data?.latest?.time || tw.data?.forecast?.publish_time || null;
+    const twStatus = taiwanDataStatus(twReadingTime, nowMs);
 
-  if (error && !data) {
     return (
-      <div className="page-message" role="alert">
-        <p>Could not reach the server.</p>
-        <button type="button" onClick={retry}>Try again</button>
+      <div className="app">
+        <header className="header">
+          <div className="brand">
+            <h1>EcoShift</h1>
+            <RegionSwitch region={region} setRegion={setRegion} />
+            <p>台灣即時用電與發電結構</p>
+          </div>
+          <div className="header-right">
+            {twStatus.text && (
+              <span className={`data-age ${twStatus.stale ? 'stale' : 'fresh'}`}>
+                <span className="dot" aria-hidden="true" />
+                {twStatus.text}
+              </span>
+            )}
+          </div>
+        </header>
+
+        <TaiwanView
+          data={tw.data}
+          loading={tw.loading}
+          error={tw.error}
+          retry={tw.retry}
+          nowMs={nowMs}
+        />
       </div>
     );
   }
 
+  const { data, dataRange, loading, error, retry } = gb;
   const timeseries = data?.timeseries || [];
   const latest = latestActual(timeseries);
   const latestTs = latest?.timestamp || data?.metadata?.latest_actual || null;
@@ -258,7 +306,8 @@ export default function App() {
       <header className="header">
         <div className="brand">
           <h1>EcoShift</h1>
-          <p>Great Britain's electricity demand and CO2</p>
+          <RegionSwitch region={region} setRegion={setRegion} />
+          <p>Great Britain&apos;s electricity demand and CO2</p>
         </div>
         <div className="header-right">
           {headerNote && <span className="header-note">{headerNote}</span>}
@@ -272,49 +321,60 @@ export default function App() {
         </div>
       </header>
 
-      <section className="tiles">
-        <article className="tile">
-          <h2>Demand now</h2>
-          <p className="tile-value">{finite(demandNow) ? `${demandNow.toFixed(1)} GW` : DASH}</p>
-          <p className="tile-note">{demandNote(demandNow, yesterdayDemand) || DASH}</p>
-        </article>
-        <article className="tile">
-          <h2>CO2 per kWh now</h2>
-          <p className="tile-value">{finite(intensity) ? `${Math.round(intensity)} g` : DASH}</p>
-          <p className="tile-note">{co2Band(intensity) || DASH}</p>
-        </article>
-        <article className="tile">
-          <h2>Next peak</h2>
-          <p className="tile-value">{peak ? `${peak.value.toFixed(1)} GW` : DASH}</p>
-          <p className="tile-note">{peak ? peakWhen(peak.timestamp, nowMs) : DASH}</p>
-        </article>
-      </section>
+      {loading && !data ? (
+        <p className="page-message">Loading...</p>
+      ) : error && !data ? (
+        <div className="page-message" role="alert">
+          <p>Could not reach the server.</p>
+          <button type="button" onClick={retry}>Try again</button>
+        </div>
+      ) : (
+        <>
+          <section className="tiles">
+            <article className="tile">
+              <h2>Demand now</h2>
+              <p className="tile-value">{finite(demandNow) ? `${demandNow.toFixed(1)} GW` : DASH}</p>
+              <p className="tile-note">{demandNote(demandNow, yesterdayDemand) || DASH}</p>
+            </article>
+            <article className="tile">
+              <h2>CO2 per kWh now</h2>
+              <p className="tile-value">{finite(intensity) ? `${Math.round(intensity)} g` : DASH}</p>
+              <p className="tile-note">{co2Band(intensity) || DASH}</p>
+            </article>
+            <article className="tile">
+              <h2>Next peak</h2>
+              <p className="tile-value">{peak ? `${peak.value.toFixed(1)} GW` : DASH}</p>
+              <p className="tile-note">{peak ? peakWhen(peak.timestamp, nowMs) : DASH}</p>
+            </article>
+          </section>
 
-      <Controls
-        timeRange={timeRange}
-        setTimeRange={setTimeRange}
-        metric={metric}
-        setMetric={setMetric}
-      />
+          <Controls
+            timeRange={timeRange}
+            setTimeRange={setTimeRange}
+            metric={metric}
+            setMetric={setMetric}
+          />
 
-      <div className="chart-panel">
-        <OverlayChart data={timeseries} metric={metric} timeRange={timeRange} />
-      </div>
+          <div className="chart-panel">
+            <OverlayChart data={timeseries} metric={metric} timeRange={timeRange} />
+          </div>
 
-      <p className="accuracy">
-        {line}
-        {missing > 0 && ` The source has no ${metric === 'energy_draw' ? 'demand' : 'CO2'} data for ${missing} of the hours shown.`}
-      </p>
+          <p className="accuracy">
+            {line}
+            {missing > 0 && ` The source has no ${metric === 'energy_draw' ? 'demand' : 'CO2'} data for ${missing} of the hours shown.`}
+          </p>
 
-      <details className="sources">
-        <summary>Where the numbers come from</summary>
-        <ul>
-          <li>Demand: Elexon for the last day, every half hour; NESO before that.</li>
-          <li>CO2 per kWh: Carbon Intensity API.</li>
-          <li>Tonnes per hour = demand in GW times CO2 per kWh.</li>
-          <li>The forecast is the method with the smallest recent error: a trained model, same hour yesterday, or same hour last week.</li>
-        </ul>
-      </details>
+          <details className="sources">
+            <summary>Where the numbers come from</summary>
+            <ul>
+              <li>Demand: Elexon for the last day, every half hour; NESO before that.</li>
+              <li>CO2 per kWh: Carbon Intensity API.</li>
+              <li>Tonnes per hour = demand in GW times CO2 per kWh.</li>
+              <li>The forecast is the method with the smallest recent error: a trained model, same hour yesterday, or same hour last week.</li>
+            </ul>
+          </details>
+        </>
+      )}
     </div>
   );
 }
