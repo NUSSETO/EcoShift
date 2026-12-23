@@ -2,7 +2,7 @@
 
 **Real-time UK Energy & Carbon Emissions Dashboard**
 
-**Runs on your own computer:** `./run_all.sh`, then open http://localhost:3000
+**Runs on your own computer:** `./run.sh` opens it at http://127.0.0.1:8000
 
 EcoShift monitors UK national electricity grid demand and carbon intensity in real time. It pairs live government data with a 24-hour XGBoost ML forecast, configurable threshold alerts, and downloadable CSV reports — all presented through a dark-themed React dashboard.
 
@@ -138,6 +138,16 @@ The dashboard UI evaluates alerts **client-side** in `App.jsx` so they react ins
 ### Quick Start
 
 ```bash
+./run.sh
+```
+
+One process serves both the page and the API. It uses the first Python that already has the needed packages (`backend/.venv`, then Anaconda), updates old data by itself, and opens the browser. The page has to be built once: `cd frontend && npm install && npm run build`.
+
+### Development
+
+`./run_all.sh` installs everything and starts both servers with live reload, or step by step:
+
+```bash
 # 1. Clone
 git clone <repo-url> && cd ecoshift
 
@@ -174,7 +184,7 @@ npm run dev -- --port 3000
 
 | Variable | Default | Description |
 |----------|---------|-------------|
-| `VITE_API_URL` | `http://localhost:8000` | Backend API base URL |
+| `VITE_API_URL` | `http://localhost:8000` in development, empty in a build | Backend API base URL; empty means the server the page was opened from |
 
 ---
 
@@ -216,7 +226,7 @@ The build runs data ingestion and model training on each deploy — Render's fil
   publish = "dist"
 ```
 
-`frontend/.env.production` sets `VITE_API_URL` to the live Render backend URL — update this if your Render service URL changes.
+Set `VITE_API_URL` in `frontend/.env.production` to your backend's address before you build; it is empty by default because `run.sh` serves the page and the API together.
 
 ---
 

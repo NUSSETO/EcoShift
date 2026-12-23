@@ -45,7 +45,7 @@ export function useData(timeRange = '24H') {
             let wasAborted = false;
 
             try {
-                const baseUrl = import.meta.env.VITE_API_URL || 'http://localhost:8000';
+                const baseUrl = import.meta.env.VITE_API_URL ?? 'http://localhost:8000';
                 const res = await fetch(`${baseUrl}/api/v1/metrics/timeseries?range=${timeRange}`, {
                     signal: currentController.signal
                 });

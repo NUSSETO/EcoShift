@@ -5,6 +5,7 @@ import io
 import json
 import logging
 import os
+import subprocess
 import sys
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -931,5 +932,22 @@ def test_data_ingest_allows_complete_shorter_window(tmp_path, monkeypatch):
     assert saved.index.max() > idx.max()
 
 
-
+def test_api_works_without_slowapi_and_serves_the_built_page():
+    """On one computer slowapi may be missing; the API and the built page must still work."""
+    code = (
+        "import sys; sys.modules['slowapi'] = None\n"
+        "import api.main as m\n"
+        "from fastapi.testclient import TestClient\n"
+        "c = TestClient(m.app)\n"
+        "assert m.Limiter is None\n"
+        "assert c.get('/health').status_code == 200\n"
+        "page = c.get('/')\n"
+        "built = (m.FRONTEND_DIST / 'index.html').is_file()\n"
+        "assert page.status_code == (200 if built else 404)\n"
+        "assert not built or 'EcoShift' in page.text\n"
+    )
+    backend = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "backend"))
+    env = {**os.environ, "DISABLE_BACKGROUND_REFRESH": "true"}
+    done = subprocess.run([sys.executable, "-c", code], cwd=backend, env=env, capture_output=True, text=True, timeout=60)
+    assert done.returncode == 0, done.stderr
 

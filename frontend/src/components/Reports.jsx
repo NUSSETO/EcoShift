@@ -53,7 +53,7 @@ function ReportCard({ card, energyThreshold, carbonThreshold }) {
         try {
             setIsGenerating(true);
             setDownloadError(null);
-            const baseUrl = import.meta.env.VITE_API_URL || 'http://localhost:8000';
+            const baseUrl = import.meta.env.VITE_API_URL ?? 'http://localhost:8000';
 
             let url = `${baseUrl}/api/v1/metrics/report?type=${card.type}`;
             if (card.hasRange) url += `&range=${selectedRange}`;

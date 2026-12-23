@@ -5,6 +5,7 @@ Endpoints:
     GET /health                      Service readiness (data + model status)
     GET /api/v1/metrics/timeseries   Actuals + 24h ML forecast + alerts (cached 5 min)
     GET /api/v1/metrics/report       CSV export (timeseries / summary / forecast / alerts)
+    GET /                            The built dashboard, when frontend/dist exists
 
 Background tasks:
     - Startup refresh when the newest observation is older than the stale limit
@@ -28,12 +29,17 @@ from typing import Optional
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import JSONResponse, StreamingResponse
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.staticfiles import StaticFiles
 from pathlib import Path
 from pydantic import BaseModel
 
-from slowapi import Limiter, _rate_limit_exceeded_handler
-from slowapi.util import get_remote_address
-from slowapi.errors import RateLimitExceeded
+try:
+    from slowapi import Limiter, _rate_limit_exceeded_handler
+    from slowapi.util import get_remote_address
+    from slowapi.errors import RateLimitExceeded
+except ImportError:
+    # Rate limiting only matters on a shared server; run without it on one computer.
+    Limiter = None
 
 from api.config import settings
 from ml.ml_forecast import EnergyForecaster
@@ -232,10 +238,20 @@ async def lifespan(app: FastAPI):
                 pass
 
 
-limiter = Limiter(key_func=get_remote_address)
+class _NoLimiter:
+    """Stands in for slowapi's Limiter when that package is not installed."""
+
+    def limit(self, _rule: str):
+        return lambda endpoint: endpoint
+
+
 app = FastAPI(title="EcoShift API", lifespan=lifespan)
-app.state.limiter = limiter
-app.add_exception_handler(RateLimitExceeded, _rate_limit_exceeded_handler)
+if Limiter is None:
+    limiter = _NoLimiter()
+else:
+    limiter = Limiter(key_func=get_remote_address)
+    app.state.limiter = limiter
+    app.add_exception_handler(RateLimitExceeded, _rate_limit_exceeded_handler)
 
 class ErrorResponse(BaseModel):
     error: str
@@ -669,3 +685,10 @@ def generate_report(
 
     headers = {"Content-Disposition": f'attachment; filename="{filename}"'}
     return StreamingResponse(iter([csv_content]), media_type="text/csv", headers=headers)
+
+
+# Serve the built dashboard from the same address, so one process is enough to use
+# the app. Mounted last: every API route above is matched first.
+FRONTEND_DIST = Path(__file__).resolve().parents[2] / "frontend" / "dist"
+if (FRONTEND_DIST / "index.html").is_file():
+    app.mount("/", StaticFiles(directory=FRONTEND_DIST, html=True), name="dashboard")
