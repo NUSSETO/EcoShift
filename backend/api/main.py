@@ -26,6 +26,7 @@ import time
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
 from typing import Optional
+from zoneinfo import ZoneInfo
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import JSONResponse, StreamingResponse
 from fastapi.middleware.cors import CORSMiddleware
@@ -395,7 +396,7 @@ def _get_timeseries_data(range: str = "24H") -> dict:
     if range == "7D":
         start_time = last_timestamp - timedelta(days=7)
     elif range == "MTD":
-        start_time = last_timestamp.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
+        start_time = last_timestamp.tz_convert(UK_TZ).normalize().replace(day=1).tz_convert("UTC")
     else:
         start_time = last_timestamp - timedelta(hours=24)
 
@@ -419,7 +420,9 @@ def _get_timeseries_data(range: str = "24H") -> dict:
         carbon_col = 'carbon_t' if 'carbon_t' in df_display.columns else 'carbon_emissions'
 
         historical_ts = []
-        for _, row in df_display.sort_values('timestamp').iterrows():
+        # Hours the source left out stay visible as gaps.
+        df_display = df_display.set_index('timestamp').asfreq('1h').reset_index()
+        for _, row in df_display.iterrows():
             ts_str = row['timestamp'].strftime("%Y-%m-%dT%H:%M:%SZ")
             e_val = max(0.0, round(float(row[energy_col]), 2)) if pd.notna(row[energy_col]) else None
             c_val = max(0.0, round(float(row[carbon_col]), 2)) if pd.notna(row[carbon_col]) else None
@@ -520,12 +523,15 @@ def _build_timeseries_csv(timeseries: list) -> str:
     return output.getvalue()
 
 
+UK_TZ = ZoneInfo("Europe/London")
+
+
 def _is_finite_number(val) -> bool:
     return isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(val)
 
 
 def _build_summary_csv(timeseries: list) -> str:
-    """Daily summary: one row per UTC calendar day with total, peak, average, and hours per metric."""
+    """Daily summary: one row per British calendar day with total, peak, average, and hours per metric."""
     days: dict = collections.defaultdict(lambda: {
         "energy_actuals": [], "carbon_actuals": []
     })
@@ -533,7 +539,7 @@ def _build_summary_csv(timeseries: list) -> str:
         ts = row.get("timestamp", "")
         if not ts:
             continue
-        day = ts[:10]  # "YYYY-MM-DD" (UTC)
+        day = datetime.fromisoformat(ts.replace("Z", "+00:00")).astimezone(UK_TZ).date().isoformat()
         e_actual = row.get("energy_draw", {}).get("actual")
         c_actual = row.get("carbon_emissions", {}).get("actual")
         has_e = _is_finite_number(e_actual)

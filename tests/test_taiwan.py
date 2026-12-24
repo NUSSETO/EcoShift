@@ -180,7 +180,21 @@ def test_one_source_failing_keeps_last_good_values(tmp_path):
     assert payload["yesterday"]["peak_gw"] == pytest.approx(31.985)
     # Generation updated to the new reading.
     assert payload["latest"]["time"] == "2026-12-24T01:15:00+08:00"
-    assert len(payload["readings_24h"]) == 2
+    # The demand is unknown then: the generation is no stand-in for it.
+    assert payload["latest"]["load_gw"] is None or payload["latest"]["load_gw"] == payload["readings_24h"][0]["load_gw"]
+    assert len(payload["readings_24h"]) == 1
+    # The day after, "today's" peak of the day before is not shown any more.
+    later = store.get_payload(now=now + timedelta(days=1, hours=1))
+    assert later["forecast"] is None and later["yesterday"] is None
+    assert later["readings_24h"] == []
+
+
+def test_a_month_that_is_not_over_is_compared_with_the_same_days():
+    rows = [{"date": f"{y}-12-{d:02d}", "peak_gw": 30.0 if d <= 10 else 40.0, "reserve_rate": None}
+            for y, last in ((2025, 31), (2026, 10)) for d in range(1, last + 1)]
+    out = taiwan.compute_month_comparison(rows)
+    assert (out["latest_days"], out["prev_year_days"]) == (10, 10)
+    assert out["latest_avg_peak_gw"] == out["prev_year_avg_peak_gw"] == 30.0
 
 
 def test_same_reading_twice_stored_once(tmp_path):

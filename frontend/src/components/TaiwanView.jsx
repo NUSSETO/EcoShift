@@ -225,6 +225,10 @@ export default function TaiwanView({ data, loading, error, retry, nowMs }) {
   const dailyTicks = dailyData.filter((d) => d.tick).map((d) => d.date);
   const compSentence = monthComparisonSentence(data?.month_comparison);
 
+  // The mix and the demand come from two files; one of them can stand still.
+  const generationIsOld = latest?.generation_time
+    && nowMs - new Date(latest.generation_time).getTime() > 60 * 60 * 1000;
+
   const reserveNote = finite(forecast?.reserve_gw)
     ? `備轉容量 ${forecast.reserve_gw.toFixed(1)} GW`
     : '台電今日預測';
@@ -275,7 +279,10 @@ export default function TaiwanView({ data, loading, error, retry, nowMs }) {
           <div className="tw-card-header">
             <h2>發電結構</h2>
             {finite(latest?.total_generation_gw) && (
-              <span className="tw-card-sub">合計 {latest.total_generation_gw.toFixed(1)} GW</span>
+              <span className="tw-card-sub">
+                {generationIsOld ? `${formatTwMonthDayClock(latest.generation_time)} 的資料・` : ''}
+                合計 {latest.total_generation_gw.toFixed(1)} GW
+              </span>
             )}
           </div>
 

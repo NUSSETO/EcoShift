@@ -51,7 +51,7 @@ export function taiwanDataStatus(latestIso, nowMs) {
   const hoursOld = ageMs / ONE_HOUR_MS;
   if (hoursOld > 2) {
     return {
-      text: `資料已逾 ${Math.max(2, Math.round(hoursOld))} 小時（${formatTwClock(latestIso)} 台灣時間）`,
+      text: `資料已逾 ${Math.floor(hoursOld)} 小時（${formatTwClock(latestIso)} 台灣時間）`,
       stale: true,
     };
   }

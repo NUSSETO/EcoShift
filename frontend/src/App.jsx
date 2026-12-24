@@ -71,11 +71,22 @@ function co2Band(grams) {
   return '高（高於 200）';
 }
 
-function nextPeak(timeseries, latestTs) {
+// The same time by the British clock: 23 or 25 hours ago after a clock change.
+function sameTimeYesterday(iso) {
+  const clock = ukHourMinute(iso);
+  const hours = [24, 23, 25].find(
+    (h) => ukHourMinute(new Date(iso).getTime() - h * 3600000) === clock,
+  ) ?? 24;
+  return new Date(new Date(iso).getTime() - hours * 3600000).toISOString().replace('.000Z', 'Z');
+}
+
+function nextPeak(timeseries, latestTs, nowMs) {
   if (!timeseries || !latestTs) return null;
   let best = null;
   for (const row of timeseries) {
     if (row.timestamp <= latestTs) continue;
+    // An hour that is over is no coming peak, even while its reading is still missing.
+    if (new Date(row.timestamp).getTime() + 3600000 <= nowMs) continue;
     const value = row.energy_draw?.predicted;
     if (!finite(value)) continue;
     if (!best || value > best.value) best = { value, timestamp: row.timestamp };
@@ -91,6 +102,7 @@ function peakWhen(peakTs, nowMs) {
 // Hours up to the last reading for which the source has no value.
 function missingHours(timeseries, metric) {
   const last = timeseries.findLastIndex((row) => finite(row[metric]?.actual));
+  if (last < 0) return 0;
   return timeseries.slice(0, last).filter((row) => !finite(row[metric]?.actual)).length;
 }
 
@@ -103,7 +115,7 @@ function dataStatus(latestTs, nowMs) {
   const to = ukHourMinute(new Date(end).toISOString());
   const hoursOld = ageMs / 3600000;
   if (hoursOld > 3) {
-    const hours = Math.max(1, Math.round(hoursOld));
+    const hours = Math.floor(hoursOld);
     return { text: `資料已逾 ${hours} 小時`, stale: true };
   }
   return {
@@ -279,7 +291,7 @@ export default function App() {
 
   const demandNow = latest && finite(latest.energy_draw?.actual) ? latest.energy_draw.actual : null;
   const yesterdayTs = latestTs
-    ? new Date(new Date(latestTs).getTime() - 24 * 60 * 60 * 1000).toISOString().replace('.000Z', 'Z')
+    ? sameTimeYesterday(latestTs)
     : null;
   const yesterdayRow = yesterdayTs ? findByTime(timeseries, yesterdayTs) : null;
   const yesterdayDemand = yesterdayRow && finite(yesterdayRow.energy_draw?.actual)
@@ -291,7 +303,7 @@ export default function App() {
     ? (carbonNow / demandNow)
     : null;
 
-  const peak = nextPeak(timeseries, latestTs);
+  const peak = nextPeak(timeseries, latestTs, nowMs);
   const missing = missingHours(timeseries, metric);
   const line = accuracyLine(data?.metadata?.forecast_accuracy, metric);
 

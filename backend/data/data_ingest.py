@@ -283,6 +283,11 @@ def main():
     df_merged = df_demand.join(df_carbon, how="left")
     df_merged["intensity"] = df_merged["intensity_actual"].fillna(df_merged["intensity_forecast"])
 
+    # One of the two half hours without a figure takes the other one's. Otherwise the
+    # hour would divide the carbon of one half by the demand of both.
+    df_merged["intensity"] = df_merged["intensity"].fillna(
+        df_merged["intensity"].resample("1h").transform("mean"))
+
     # GW * gCO2/kWh is numerically tonnes of CO2 per hour.
     df_merged["demand_gw"] = df_merged["national_demand_mw"] / 1000.0
     df_merged["carbon_t"] = df_merged["demand_gw"] * df_merged["intensity"]

@@ -7,6 +7,7 @@ Sources (all public, UTF-8 with optional BOM, 20s timeout):
 - d006005/001.csv: daily peak and reserve rate since Jan 1 of last year (fetched <= 1/day)
 """
 
+import calendar
 import csv
 import io
 import json
@@ -305,7 +306,12 @@ def compute_month_comparison(all_daily: list[dict]) -> Optional[dict]:
     prev_ym = f"{newest_year - 1:04d}-{newest_month:02d}"
 
     latest_peaks = [r["peak_gw"] for r in all_daily if r["date"].startswith(latest_ym)]
-    prev_peaks = [r["peak_gw"] for r in all_daily if r["date"].startswith(prev_ym)]
+    # A month that is not over yet is compared with the same days of last year.
+    # The file ends on the last day of a month, except for such a month.
+    last_day = newest_date[8:]
+    whole = int(last_day) == calendar.monthrange(newest_year, newest_month)[1]
+    prev_peaks = [r["peak_gw"] for r in all_daily
+                  if r["date"].startswith(prev_ym) and (whole or r["date"][8:] <= last_day)]
     if not latest_peaks or not prev_peaks:
         return None
 
@@ -473,7 +479,8 @@ class TaiwanStore:
                 load_gw = (
                     summary_result["curr_load_gw"]
                     if summary_ok and summary_result and summary_result.get("curr_load_gw") is not None
-                    else gen_result["total_gw"]
+                    # Generation is some 8% above the demand (pumping, the plants' own use).
+                    else None
                 )
                 try:
                     self._upsert_reading_unlocked(
@@ -495,7 +502,7 @@ class TaiwanStore:
 
         if gen is not None:
             groups, total_gw = format_groups_list(gen["groups_gw"])
-            load_gw = gen["total_gw"]
+            load_gw = None
             reading_dt = gen["time"]
             if summary is not None and summary.get("curr_load_gw") is not None:
                 pub = summary.get("publish_time")
@@ -505,17 +512,18 @@ class TaiwanStore:
                         reading_dt = pub
             return {
                 "time": reading_dt.isoformat(),
-                "load_gw": round(float(load_gw), 3),
+                "load_gw": round(float(load_gw), 3) if load_gw is not None else None,
+                "generation_time": gen["time"].isoformat(),
                 "total_generation_gw": total_gw,
                 "groups": groups,
             }
 
         if not df.empty:
-            last_ts = df.index.max().to_pydatetime().astimezone(TAIWAN_TZ)
+            last_ts = generation_ts = df.index.max().to_pydatetime().astimezone(TAIWAN_TZ)
             row = df.iloc[-1]
             groups_gw = {k: (float(row[k]) if pd.notna(row[k]) else 0.0) for k in GROUP_KEYS}
             groups, total_gw = format_groups_list(groups_gw)
-            load_val = float(row["load_gw"]) if pd.notna(row["load_gw"]) else total_gw
+            load_val = float(row["load_gw"]) if pd.notna(row["load_gw"]) else None
             if summary is not None and summary.get("curr_load_gw") is not None:
                 pub = summary.get("publish_time")
                 if pub is not None and pub > last_ts:
@@ -523,7 +531,8 @@ class TaiwanStore:
                     last_ts = pub
             return {
                 "time": last_ts.isoformat(),
-                "load_gw": round(load_val, 3),
+                "load_gw": round(load_val, 3) if load_val is not None else None,
+                "generation_time": generation_ts.isoformat(),
                 "total_generation_gw": total_gw,
                 "groups": groups,
             }
@@ -539,10 +548,10 @@ class TaiwanStore:
 
         return None
 
-    def _readings_24h_unlocked(self, df: pd.DataFrame) -> list[dict]:
+    def _readings_24h_unlocked(self, df: pd.DataFrame, now_tw: datetime) -> list[dict]:
         if df.empty:
             return []
-        cutoff = df.index.max() - timedelta(hours=24)
+        cutoff = now_tw - timedelta(hours=24)
         recent = df[df.index >= cutoff]
         readings = []
         for ts, row in recent.iterrows():
@@ -561,9 +570,14 @@ class TaiwanStore:
         with self._lock:
             df = self._read_parquet_unlocked()
             latest = self._latest_reading_unlocked(df)
-            readings_24h = self._readings_24h_unlocked(df)
-            forecast = dict(self._last_summary["forecast"]) if self._last_summary else None
-            yesterday = dict(self._last_summary["yesterday"]) if self._last_summary else None
+            readings_24h = self._readings_24h_unlocked(df, now_tw)
+            # "Today" and "yesterday" in the summary count from the day it was published.
+            summary = self._last_summary
+            published = summary.get("publish_time") if summary else None
+            if published is not None and published.astimezone(TAIWAN_TZ).date() != now_tw.date():
+                summary = None
+            forecast = dict(summary["forecast"]) if summary else None
+            yesterday = dict(summary["yesterday"]) if summary else None
             daily_history = list(self._daily_all[-365:])
             month_comparison = compute_month_comparison(self._daily_all)
             problems = [
