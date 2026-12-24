@@ -1,45 +1,30 @@
-export default function Controls({ timeRange, setTimeRange, metric, setMetric }) {
+const METRICS = [['energy_draw', '用電'], ['carbon_emissions', '二氧化碳']];
+const RANGES = [['24H', '過去 24 小時'], ['7D', '7 天'], ['MTD', '這個月']];
+
+function Choice({ label, options, value, onChange }) {
+    return (
+        <div className="look-row" role="group" aria-label={label}>
+            {options.map(([key, text]) => (
+                <button
+                    key={key}
+                    type="button"
+                    className="look-button is-small"
+                    aria-pressed={value === key}
+                    onClick={() => onChange(key)}
+                >
+                    {text}
+                </button>
+            ))}
+        </div>
+    );
+}
+
+export default function Controls({ timeRange, setTimeRange, metric, setMetric, children }) {
     return (
         <div className="controls">
-            <div className="segmented" role="group" aria-label="指標">
-                <button
-                    type="button"
-                    aria-pressed={metric === 'energy_draw'}
-                    onClick={() => setMetric('energy_draw')}
-                >
-                    用電
-                </button>
-                <button
-                    type="button"
-                    aria-pressed={metric === 'carbon_emissions'}
-                    onClick={() => setMetric('carbon_emissions')}
-                >
-                    二氧化碳
-                </button>
-            </div>
-            <div className="segmented" role="group" aria-label="時間範圍">
-                <button
-                    type="button"
-                    aria-pressed={timeRange === '24H'}
-                    onClick={() => setTimeRange('24H')}
-                >
-                    過去 24 小時
-                </button>
-                <button
-                    type="button"
-                    aria-pressed={timeRange === '7D'}
-                    onClick={() => setTimeRange('7D')}
-                >
-                    7 天
-                </button>
-                <button
-                    type="button"
-                    aria-pressed={timeRange === 'MTD'}
-                    onClick={() => setTimeRange('MTD')}
-                >
-                    這個月
-                </button>
-            </div>
+            <Choice label="指標" options={METRICS} value={metric} onChange={setMetric} />
+            <Choice label="時間範圍" options={RANGES} value={timeRange} onChange={setTimeRange} />
+            {children}
         </div>
     );
 }

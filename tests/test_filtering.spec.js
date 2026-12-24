@@ -54,7 +54,8 @@ test('one-page dashboard filters and sources', async ({ page }) => {
   await page.goto('/');
   await expect(page.getByRole('heading', { name: 'EcoShift' })).toBeVisible();
   await page.getByRole('button', { name: '英國' }).click();
-  await expect(page.getByText('英國用電與二氧化碳排放')).toBeVisible();
+  await expect(page.getByRole('button', { name: '英國' })).toHaveAttribute('aria-pressed', 'true');
+  await expect(page.getByRole('heading', { name: '每度電的二氧化碳' })).toBeVisible();
   await expect(page.getByRole('heading', { name: '現在用電' })).toBeVisible();
   await expect(page.locator('.recharts-surface')).toBeVisible();
 
@@ -105,4 +106,23 @@ test('Taiwan opens first', async ({ page }) => {
   payload.readings_24h = [100, 80, 60, 40, 20, 0].map((minutes) => reading(minutes, 27));
   await page.reload();
   await expect(page.locator('.recharts-surface')).toHaveCount(2);
+});
+
+test('the last 24 hours keep their axis whenever the readings start', async ({ page }) => {
+  await page.clock.setFixedTime(new Date('2026-12-24T13:20:00+08:00'));
+  const at = (time) => ({ time: `2026-12-24T${time}:00+08:00`, load_gw: 27 });
+  const payload = {
+    latest: { time: '2026-12-24T13:00:00+08:00', load_gw: 27, groups: [] }, forecast: null, yesterday: null,
+    readings_24h: ['01:10', '01:20', '02:00', '12:00', '12:30', '13:00'].map(at),
+    daily_history: [], month_comparison: null, problems: [],
+  };
+  await page.route('**/api/v1/taiwan', (route) => route.fulfill({ json: payload }));
+  await page.goto('/');
+  const hours = page.locator('.recharts-xAxis-tick-labels text');
+  await expect(hours).toHaveText(['15:00', '18:00', '21:00', '00:00', '03:00', '06:00', '09:00', '12:00']);
+  await expect(page.getByText('沒有資料')).toHaveCount(2);
+  payload.readings_24h = ['11:30', '11:45', '12:00', '12:30', '12:45', '13:00'].map(at);
+  await page.reload();
+  await expect(hours).toHaveCount(8);
+  await expect(page.getByText('沒有資料')).toHaveCount(1);
 });

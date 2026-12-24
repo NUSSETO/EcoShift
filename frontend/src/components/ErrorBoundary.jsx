@@ -16,8 +16,8 @@ class ErrorBoundary extends React.Component {
     if (this.state.hasError) {
       return (
         <div className="page-message" role="alert">
-          <p>The page failed to load.</p>
-          <button type="button" onClick={() => window.location.reload()}>Reload</button>
+          <p>頁面無法顯示。</p>
+          <button type="button" className="look-button is-primary" onClick={() => window.location.reload()}>重新載入</button>
         </div>
       );
     }

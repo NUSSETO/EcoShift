@@ -1,4 +1,3 @@
-import { useEffect, useState } from 'react';
 import {
     LineChart,
     Line,
@@ -9,6 +8,7 @@ import {
     ResponsiveContainer,
     ReferenceLine,
 } from 'recharts';
+import { useChartColors } from '../chartColors';
 
 const UK = 'Europe/London';
 
@@ -39,26 +39,9 @@ function formatUkTime(iso) {
     return `${p.month}/${p.day}（${p.weekday}）${p.hour}:${p.minute}`;
 }
 
-function useChartColors() {
-    const read = () => {
-        const dark = window.matchMedia('(prefers-color-scheme: dark)').matches;
-        return dark
-            ? { measured: '#6aa9ff', forecast: '#f0a05a', quiet: '#a3aba2', line: '#343a34', text: '#e9ece6', card: '#1e221e' }
-            : { measured: '#1f6fd6', forecast: '#c2570c', quiet: '#626a63', line: '#dfe2da', text: '#1f2420', card: '#ffffff' };
-    };
-    const [colors, setColors] = useState(read);
-    useEffect(() => {
-        const mq = window.matchMedia('(prefers-color-scheme: dark)');
-        const onChange = () => setColors(read());
-        mq.addEventListener('change', onChange);
-        return () => mq.removeEventListener('change', onChange);
-    }, []);
-    return colors;
-}
-
-// 24 hours: clock times. 7 days: day names. The month: dates.
+// 24 hours: every fourth hour. 7 days: day names. The month: dates.
 function tickText(p, timeRange) {
-    if (timeRange === '24H') return `${p.hour}:${p.minute}`;
+    if (timeRange === '24H') return Number(p.hour) % 4 === 0 ? `${p.hour}:${p.minute}` : '';
     if (p.hour !== '00') return '';
     return timeRange === '7D' ? `${p.month}/${p.day} ${p.weekday}` : `${p.month}/${p.day}`;
 }
@@ -124,7 +107,6 @@ function BorderLabel({ viewBox, colors }) {
 
 export default function OverlayChart({ data, metric, timeRange }) {
     const colors = useChartColors();
-    const longRange = timeRange !== '24H';
     const chartData = prepareChartData(data, metric, timeRange);
     const hasAnyData = chartData.some((p) => p.actual != null || p.predicted != null);
     const unit = metric === 'energy_draw' ? 'GW' : '公噸 CO2/小時';
@@ -140,9 +122,7 @@ export default function OverlayChart({ data, metric, timeRange }) {
 
     const lastMeasured = chartData.findLast((p) => p.actual != null)?.timestamp;
     const tickByTs = new Map(chartData.map((d) => [d.timestamp, d.tick]));
-    const ticks = longRange
-        ? chartData.filter((d) => d.tick).map((d) => d.timestamp)
-        : undefined;
+    const ticks = chartData.filter((d) => d.tick).map((d) => d.timestamp);
 
     return (
         <div className="chart-fill">
@@ -153,7 +133,7 @@ export default function OverlayChart({ data, metric, timeRange }) {
                         dataKey="timestamp"
                         ticks={ticks}
                         interval="preserveStart"
-                        minTickGap={longRange ? 20 : 36}
+                        minTickGap={20}
                         tickFormatter={(value) => tickByTs.get(value) || ''}
                         stroke={colors.quiet}
                         tick={{ fill: colors.quiet, fontSize: 12 }}

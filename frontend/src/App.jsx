@@ -138,25 +138,30 @@ function accuracyLine(accuracy, metric) {
   return `預測平均誤差每小時 ${tonnes(block.mae)} 公噸（過去 ${days} 天）；若沿用昨天同時段，誤差為 ${tonnes(block.baseline_mae)} 公噸。`;
 }
 
-function RegionSwitch({ region, setRegion }) {
+function TopBar({ region, setRegion, status }) {
   return (
-    <div className="region-switch" role="group" aria-label="地區切換">
-      <button
-        type="button"
-        aria-pressed={region === 'TW'}
-        onClick={() => setRegion('TW')}
-      >
-        台灣
-      </button>
-      <span className="region-divider" aria-hidden="true" />
-      <button
-        type="button"
-        aria-pressed={region === 'GB'}
-        onClick={() => setRegion('GB')}
-      >
-        英國
-      </button>
-    </div>
+    <header className="look-top">
+      <h1 className="look-name">EcoShift</h1>
+      <nav className="look-tabs" aria-label="地區">
+        {[['TW', '台灣'], ['GB', '英國']].map(([key, text]) => (
+          <button
+            key={key}
+            type="button"
+            className="look-tab"
+            aria-pressed={region === key}
+            onClick={() => setRegion(key)}
+          >
+            {text}
+          </button>
+        ))}
+      </nav>
+      {status.text && (
+        <div className={`look-end data-age ${status.stale ? 'stale' : ''}`}>
+          <span className="dot" aria-hidden="true" />
+          {status.text}
+        </div>
+      )}
+    </header>
   );
 }
 
@@ -209,9 +214,10 @@ function DownloadMenu({ timeRange, disabled }) {
 
   return (
     <div className="download" ref={wrapRef}>
+      {failed && <span className="download-fail" role="alert">下載失敗</span>}
       <button
         type="button"
-        className="download-btn"
+        className="look-button is-small"
         aria-haspopup="menu"
         aria-expanded={open}
         disabled={disabled}
@@ -221,18 +227,17 @@ function DownloadMenu({ timeRange, disabled }) {
       </button>
       {open && (
         <div className="download-menu" role="menu">
-          <button type="button" role="menuitem" onClick={() => download('timeseries', timeRange)}>
+          <button type="button" className="look-tab" role="menuitem" onClick={() => download('timeseries', timeRange)}>
             目前圖表
           </button>
-          <button type="button" role="menuitem" onClick={() => download('summary', summaryRange)}>
+          <button type="button" className="look-tab" role="menuitem" onClick={() => download('summary', summaryRange)}>
             每日摘要
           </button>
-          <button type="button" role="menuitem" onClick={() => download('forecast', timeRange)}>
+          <button type="button" className="look-tab" role="menuitem" onClick={() => download('forecast', timeRange)}>
             預測
           </button>
         </div>
       )}
-      {failed && <span className="download-fail">下載失敗</span>}
     </div>
   );
 }
@@ -256,29 +261,16 @@ export default function App() {
 
     return (
       <div className="app">
-        <header className="header">
-          <div className="brand">
-            <h1>EcoShift</h1>
-            <RegionSwitch region={region} setRegion={setRegion} />
-            <p>台灣即時用電與發電結構</p>
-          </div>
-          <div className="header-right">
-            {twStatus.text && (
-              <span className={`data-age ${twStatus.stale ? 'stale' : 'fresh'}`}>
-                <span className="dot" aria-hidden="true" />
-                {twStatus.text}
-              </span>
-            )}
-          </div>
-        </header>
-
-        <TaiwanView
-          data={tw.data}
-          loading={tw.loading}
-          error={tw.error}
-          retry={tw.retry}
-          nowMs={nowMs}
-        />
+        <TopBar region={region} setRegion={setRegion} status={twStatus} />
+        <main className="look-page page">
+          <TaiwanView
+            data={tw.data}
+            loading={tw.loading}
+            error={tw.error}
+            retry={tw.retry}
+            nowMs={nowMs}
+          />
+        </main>
       </div>
     );
   }
@@ -307,87 +299,78 @@ export default function App() {
   const missing = missingHours(timeseries, metric);
   const line = accuracyLine(data?.metadata?.forecast_accuracy, metric);
 
-  let headerNote = '';
+  let notice = '';
   if (error && data) {
-    headerNote = dataRange && dataRange !== timeRange
+    notice = dataRange && dataRange !== timeRange
       ? '無法載入此時間範圍，目前顯示上次紀錄。'
       : '無法更新資料，目前顯示上次紀錄。';
   }
 
   return (
     <div className="app">
-      <header className="header">
-        <div className="brand">
-          <h1>EcoShift</h1>
-          <RegionSwitch region={region} setRegion={setRegion} />
-          <p>英國用電與二氧化碳排放</p>
-        </div>
-        <div className="header-right">
-          {headerNote && <span className="header-note">{headerNote}</span>}
-          {status.text && (
-            <span className={`data-age ${status.stale ? 'stale' : 'fresh'}`}>
-              <span className="dot" aria-hidden="true" />
-              {status.text}
-            </span>
-          )}
-          <DownloadMenu timeRange={timeRange} disabled={!data} />
-        </div>
-      </header>
-
-      {loading && !data ? (
-        <p className="page-message">載入中...</p>
-      ) : error && !data ? (
-        <div className="page-message" role="alert">
-          <p>無法連線至伺服器。</p>
-          <button type="button" onClick={retry}>重試</button>
-        </div>
-      ) : (
-        <>
-          <section className="tiles">
-            <article className="tile">
-              <h2>現在用電</h2>
-              <p className="tile-value">{finite(demandNow) ? `${demandNow.toFixed(1)} GW` : DASH}</p>
-              <p className="tile-note">{demandNote(demandNow, yesterdayDemand) || DASH}</p>
-            </article>
-            <article className="tile">
-              <h2>每度電的二氧化碳</h2>
-              <p className="tile-value">{finite(intensity) ? `${Math.round(intensity)} g` : DASH}</p>
-              <p className="tile-note">{co2Band(intensity) || DASH}</p>
-            </article>
-            <article className="tile">
-              <h2>下一個尖峰</h2>
-              <p className="tile-value">{peak ? `${peak.value.toFixed(1)} GW` : DASH}</p>
-              <p className="tile-note">{peak ? peakWhen(peak.timestamp, nowMs) : DASH}</p>
-            </article>
-          </section>
-
-          <Controls
-            timeRange={timeRange}
-            setTimeRange={setTimeRange}
-            metric={metric}
-            setMetric={setMetric}
-          />
-
-          <div className="chart-panel">
-            <OverlayChart data={timeseries} metric={metric} timeRange={timeRange} />
+      <TopBar region={region} setRegion={setRegion} status={status} />
+      <main className="look-page page">
+        {loading && !data ? (
+          <p className="page-message">載入中...</p>
+        ) : error && !data ? (
+          <div className="page-message" role="alert">
+            <p>無法連線至伺服器。</p>
+            <button type="button" className="look-button is-primary" onClick={retry}>重試</button>
           </div>
+        ) : (
+          <>
+            {notice && <p className="notice" role="status">{notice}</p>}
 
-          <p className="accuracy">
-            {line}
-            {missing > 0 && `顯示的時段中有 ${missing} 小時缺少來源的${metric === 'energy_draw' ? '用電' : '二氧化碳'}資料。`}
-          </p>
+            <section className="tiles">
+              <article className="look-card tile">
+                <h2>現在用電</h2>
+                <p className="look-number">{finite(demandNow) ? `${demandNow.toFixed(1)} GW` : DASH}</p>
+                <p className="tile-note">{demandNote(demandNow, yesterdayDemand) || DASH}</p>
+              </article>
+              <article className="look-card tile">
+                <h2>每度電的二氧化碳</h2>
+                <p className="look-number">{finite(intensity) ? `${Math.round(intensity)} g` : DASH}</p>
+                <p className="tile-note">{co2Band(intensity) || DASH}</p>
+              </article>
+              <article className="look-card tile">
+                <h2>下一個尖峰</h2>
+                <p className="look-number">{peak ? `${peak.value.toFixed(1)} GW` : DASH}</p>
+                <p className="tile-note">{peak ? peakWhen(peak.timestamp, nowMs) : DASH}</p>
+              </article>
+            </section>
 
-          <details className="sources">
-            <summary>資料來源與說明</summary>
-            <ul>
-              <li>用電：過去一天取自 Elexon（每半小時一筆），更早之前取自 NESO。</li>
-              <li>每度電二氧化碳：Carbon Intensity API。</li>
-              <li>每小時排放公噸數 = 用電（GW）× 每度電二氧化碳（g）。</li>
-              <li>預測採用近期誤差最小的方法：訓練模型、昨天同時段或上週同時段。</li>
-            </ul>
-          </details>
-        </>
-      )}
+            <section className="look-card chart-card">
+              <Controls
+                timeRange={timeRange}
+                setTimeRange={setTimeRange}
+                metric={metric}
+                setMetric={setMetric}
+              >
+                <DownloadMenu timeRange={timeRange} disabled={!data} />
+              </Controls>
+              <div className="chart-body">
+                <OverlayChart data={timeseries} metric={metric} timeRange={dataRange || timeRange} />
+              </div>
+            </section>
+
+            <div className="small-print">
+              <p>
+                {line}
+                {missing > 0 && `顯示的時段中有 ${missing} 小時缺少來源的${metric === 'energy_draw' ? '用電' : '二氧化碳'}資料。`}
+              </p>
+              <details>
+                <summary>資料來源與說明</summary>
+                <ul>
+                  <li>用電：過去一天取自 Elexon（每半小時一筆），更早之前取自 NESO。</li>
+                  <li>每度電二氧化碳：Carbon Intensity API。</li>
+                  <li>每小時排放公噸數 = 用電（GW）× 每度電二氧化碳（g）。</li>
+                  <li>預測採用近期誤差最小的方法：訓練模型、昨天同時段或上週同時段。</li>
+                </ul>
+              </details>
+            </div>
+          </>
+        )}
+      </main>
     </div>
   );
 }

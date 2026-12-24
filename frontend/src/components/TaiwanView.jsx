@@ -1,4 +1,3 @@
-import { useEffect, useState } from 'react';
 import {
   LineChart,
   Line,
@@ -7,8 +6,10 @@ import {
   CartesianGrid,
   Tooltip,
   ResponsiveContainer,
+  ReferenceArea,
 } from 'recharts';
-import { ONE_HOUR_MS, formatTwAge, formatTwClock, formatTwMonthDayClock } from '../taiwanTime';
+import { useChartColors } from '../chartColors';
+import { ONE_HOUR_MS, formatTwClock, formatTwMonthDayClock, twHourTicks } from '../taiwanTime';
 
 const DASH = '\u2013';
 
@@ -74,50 +75,35 @@ function monthComparisonSentence(comp) {
   return `${yearStr} 年 ${monthNum} 月每日尖峰平均 ${cur.toFixed(1)} GW，比去年同月${dir} ${Math.abs(diff).toFixed(1)} GW${pctText}。`;
 }
 
-function useThemeChartColors() {
-  const read = () => {
-    const style = getComputedStyle(document.documentElement);
-    const pick = (name, fallback) => style.getPropertyValue(name).trim() || fallback;
-    return {
-      accent: pick('--look-accent', '#2563eb'),
-      quiet: pick('--look-quiet', '#52565e'),
-      line: pick('--look-line', '#e2e3df'),
-    };
-  };
-  const [colors, setColors] = useState(read);
-  useEffect(() => {
-    const mq = window.matchMedia('(prefers-color-scheme: dark)');
-    const onChange = () => setColors(read());
-    mq.addEventListener('change', onChange);
-    return () => mq.removeEventListener('change', onChange);
-  }, []);
-  return colors;
+// The last 24 hours up to now, whenever the readings start. Taipower only tells the load of now, so
+// there are gaps while this program was closed: the line stops there, and gaps lists them as [from, to].
+function prepareCurve(readings, nowMs) {
+  const start = nowMs - 24 * ONE_HOUR_MS;
+  const valid = readings
+    .map((r) => ({ time: r.time, timeMs: new Date(r.time).getTime(), load_gw: r.load_gw }))
+    .filter((r) => r.timeMs >= start && finite(r.load_gw))
+    .sort((a, b) => a.timeMs - b.timeMs);
+  const end = Math.max(nowMs, valid.at(-1)?.timeMs ?? nowMs);
+
+  const points = [];
+  const gaps = [];
+  let from = start;
+  for (const row of valid) {
+    if (row.timeMs - from > ONE_HOUR_MS) {
+      gaps.push([from, row.timeMs]);
+      points.push({ time: null, timeMs: from + 1, load_gw: null });
+    }
+    points.push(row);
+    from = row.timeMs;
+  }
+  if (end - from > ONE_HOUR_MS) gaps.push([from, end]);
+  return { points, gaps, domain: [start, end] };
 }
 
-// Insert null points whenever consecutive readings are more than 1 hour apart.
-function prepareCurveData(readings) {
-  if (!readings || !readings.length) return [];
-  const valid = readings
-    .map((r) => ({
-      time: r.time,
-      timeMs: new Date(r.time).getTime(),
-      load_gw: finite(r.load_gw) ? r.load_gw : null,
-    }))
-    .filter((r) => Number.isFinite(r.timeMs) && r.load_gw !== null)
-    .sort((a, b) => a.timeMs - b.timeMs);
-
-  const out = [];
-  for (let i = 0; i < valid.length; i++) {
-    if (i > 0 && valid[i].timeMs - valid[i - 1].timeMs > ONE_HOUR_MS) {
-      out.push({
-        time: null,
-        timeMs: valid[i - 1].timeMs + 1,
-        load_gw: null,
-      });
-    }
-    out.push(valid[i]);
-  }
-  return out;
+// A reading between two gaps has no line, only a dot.
+function LonelyDot({ cx, cy, index, points, stroke }) {
+  if (cy == null || points[index - 1]?.y != null || points[index + 1]?.y != null) return null;
+  return <circle cx={cx} cy={cy} r={2.5} fill={stroke} />;
 }
 
 function prepareDailyData(daily) {
@@ -181,7 +167,7 @@ function DailyTooltip({ active, payload }) {
 }
 
 export default function TaiwanView({ data, loading, error, retry, nowMs }) {
-  const colors = useThemeChartColors();
+  const colors = useChartColors();
 
   if (loading && !data) {
     return <p className="page-message">載入中...</p>;
@@ -191,7 +177,7 @@ export default function TaiwanView({ data, loading, error, retry, nowMs }) {
     return (
       <div className="page-message" role="alert">
         <p>無法連線至伺服器。</p>
-        <button type="button" onClick={retry}>重試</button>
+        <button type="button" className="look-button is-primary" onClick={retry}>重試</button>
       </div>
     );
   }
@@ -214,12 +200,9 @@ export default function TaiwanView({ data, loading, error, retry, nowMs }) {
   const reserveRate = finite(forecast?.reserve_rate) ? forecast.reserve_rate : null;
   const band = reserveBand(reserveRate);
 
-  const readingTime = latest?.time || forecast?.publish_time || null;
-  const readingAgeMs = readingTime ? Math.max(0, nowMs - new Date(readingTime).getTime()) : null;
-
   // Taipower only tells the load of now, so the curve grows while this is open.
   const hasCurve = readings24h.length >= 6;
-  const curveData = prepareCurveData(readings24h);
+  const curve = prepareCurve(readings24h, nowMs);
   const dailyData = prepareDailyData(dailyHistory);
   const dailyTickMap = new Map(dailyData.map((d) => [d.date, d.tick]));
   const dailyTicks = dailyData.filter((d) => d.tick).map((d) => d.date);
@@ -236,36 +219,33 @@ export default function TaiwanView({ data, loading, error, retry, nowMs }) {
   return (
     <>
       {(problems.length > 0 || error) && (
-        <div className="tw-problems" role="status">
+        <div className="notice" role="status">
           {error && <span>無法更新資料，目前顯示上次紀錄。</span>}
           {problems.map((msg) => (
             <span key={msg}>{msg}</span>
           ))}
-          {readingTime && readingAgeMs != null && (
-            <span>（目前顯示 {formatTwAge(readingAgeMs)} 的資料）</span>
-          )}
         </div>
       )}
 
       <section className="tiles">
-        <article className="tile">
+        <article className="look-card tile">
           <h2>現在用電</h2>
-          <p className="tile-value">{loadNow != null ? `${loadNow.toFixed(1)} GW` : DASH}</p>
+          <p className="look-number">{loadNow != null ? `${loadNow.toFixed(1)} GW` : DASH}</p>
           <p className="tile-note">
             {loadNow != null && peakForecast ? `今天尖峰的 ${Math.round((loadNow / peakForecast) * 100)}%` : DASH}
           </p>
         </article>
 
-        <article className="tile">
+        <article className="look-card tile">
           <h2>今天尖峰</h2>
-          <p className="tile-value">{peakForecast != null ? `${peakForecast.toFixed(1)} GW` : DASH}</p>
+          <p className="look-number">{peakForecast != null ? `${peakForecast.toFixed(1)} GW` : DASH}</p>
           <p className="tile-note">{peakComparisonNote(forecast, yesterday)}</p>
         </article>
 
-        <article className="tile">
+        <article className="look-card tile">
           <h2>備轉容量率</h2>
           <div className="tile-value-row">
-            <p className="tile-value">{reserveRate != null ? `${reserveRate.toFixed(1)}%` : DASH}</p>
+            <p className="look-number">{reserveRate != null ? `${reserveRate.toFixed(1)}%` : DASH}</p>
             {band && (
               <span className={`reserve-badge ${band.tone}`}>{band.label}</span>
             )}
@@ -275,7 +255,7 @@ export default function TaiwanView({ data, loading, error, retry, nowMs }) {
       </section>
 
       <section className="tw-main">
-        <article className="tw-card">
+        <article className="look-card tw-card">
           <div className="tw-card-header">
             <h2>發電結構</h2>
             {finite(latest?.total_generation_gw) && (
@@ -321,23 +301,24 @@ export default function TaiwanView({ data, loading, error, retry, nowMs }) {
         </article>
 
         <div className="tw-right">
-          {hasCurve && <article className="tw-card tw-card-chart">
+          {hasCurve && <article className="look-card tw-card tw-card-chart">
             <div className="tw-card-header">
               <h2>過去 24 小時用電</h2>
               <span className="tw-card-sub">GW・台灣時間</span>
             </div>
             <div className="tw-chart-body">
               <ResponsiveContainer width="100%" height="100%">
-                  <LineChart data={curveData} margin={{ top: 8, right: 16, left: 0, bottom: 2 }}>
+                  <LineChart data={curve.points} margin={{ top: 8, right: 20, left: 0, bottom: 2 }}>
                     <CartesianGrid stroke={colors.line} vertical={false} />
                     <XAxis
                       dataKey="timeMs"
                       type="number"
-                      domain={['dataMin', 'dataMax']}
+                      domain={curve.domain}
+                      ticks={twHourTicks(...curve.domain, 3)}
+                      interval={0}
                       tickFormatter={(ms) => formatTwClock(ms)}
                       stroke={colors.quiet}
                       tick={{ fill: colors.quiet, fontSize: 12 }}
-                      minTickGap={36}
                       axisLine={false}
                     />
                     <YAxis
@@ -347,16 +328,28 @@ export default function TaiwanView({ data, loading, error, retry, nowMs }) {
                       tickLine={false}
                       width={42}
                       domain={['auto', 'auto']}
-                      tickCount={5}
+                      tickCount={4}
+                      allowDecimals={false}
+                      interval={0}
                     />
+                    {curve.gaps.map(([from, to]) => (
+                      <ReferenceArea
+                        key={from}
+                        x1={from}
+                        x2={to}
+                        fill={colors.soft}
+                        fillOpacity={0.5}
+                        label={to - from > 3 * ONE_HOUR_MS ? { value: '沒有資料', fill: colors.quiet, fontSize: 12 } : undefined}
+                      />
+                    ))}
                     <Tooltip content={<CurveTooltip />} />
                     <Line
                       type="monotone"
                       dataKey="load_gw"
-                      stroke={colors.accent}
+                      stroke={colors.measured}
                       strokeWidth={2}
-                      dot={false}
-                      activeDot={{ r: 4, fill: colors.accent, strokeWidth: 0 }}
+                      dot={<LonelyDot />}
+                      activeDot={{ r: 4, fill: colors.measured, strokeWidth: 0 }}
                       connectNulls={false}
                       isAnimationActive={false}
                     />
@@ -365,7 +358,7 @@ export default function TaiwanView({ data, loading, error, retry, nowMs }) {
             </div>
           </article>}
 
-          <article className="tw-card tw-card-history">
+          <article className="look-card tw-card tw-card-history">
             <div className="tw-card-header">
               <h2>過去 12 個月每日尖峰</h2>
               <span className="tw-card-sub">GW</span>
@@ -395,16 +388,18 @@ export default function TaiwanView({ data, loading, error, retry, nowMs }) {
                       tickLine={false}
                       width={42}
                       domain={['auto', 'auto']}
-                      tickCount={5}
+                      tickCount={4}
+                      allowDecimals={false}
+                      interval={0}
                     />
                     <Tooltip content={<DailyTooltip />} />
                     <Line
                       type="monotone"
                       dataKey="peak_gw"
-                      stroke={colors.accent}
+                      stroke={colors.measured}
                       strokeWidth={1.75}
                       dot={false}
-                      activeDot={{ r: 4, fill: colors.accent, strokeWidth: 0 }}
+                      activeDot={{ r: 4, fill: colors.measured, strokeWidth: 0 }}
                       connectNulls={false}
                       isAnimationActive={false}
                     />

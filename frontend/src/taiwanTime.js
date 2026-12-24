@@ -33,7 +33,16 @@ export function formatTwMonthDayClock(isoOrMs) {
   return `${p.month}/${p.day} ${p.hour}:${p.minute}`;
 }
 
-export function formatTwAge(ms) {
+// Full hours between two times, every `step` hours counted from midnight in Taiwan (always UTC+8).
+export function twHourTicks(startMs, endMs, step) {
+  const stepMs = step * ONE_HOUR_MS;
+  const offset = 8 * ONE_HOUR_MS;
+  const ticks = [];
+  for (let t = Math.ceil((startMs + offset) / stepMs) * stepMs - offset; t <= endMs; t += stepMs) ticks.push(t);
+  return ticks;
+}
+
+function formatTwAge(ms) {
   const minutes = Math.max(0, Math.round(ms / 60000));
   if (minutes < 1) return '剛剛';
   if (minutes < 60) return `${minutes} 分鐘前`;
