@@ -294,3 +294,12 @@ def test_taiwan_and_gb_refreshes_are_isolated(monkeypatch):
     gb_ok2, tw_ok2 = asyncio.run(run())
     assert gb_ok2 is True
     assert tw_ok2 is False
+
+
+def test_daily_peaks_are_read_in_the_size_taipower_really_writes():
+    """The file says wan kW and carries a tenth of it; the page showed 3.2 GW for Taiwan."""
+    text = ("日期,淨尖峰供電能力(萬瓩),尖峰負載(萬瓩),備轉容量(萬瓩),備轉容量率(%)\n"
+            "20261129,331.32,278.29,53.03,19.1\n20261130,387.61,317.06,70.55,22.3\n")
+    assert [r["peak_gw"] for r in taiwan.parse_daily_csv(text)] == [27.829, 31.706]
+    right = text.replace("278.29", "2782.9").replace("317.06", "3170.6")
+    assert [r["peak_gw"] for r in taiwan.parse_daily_csv(right)] == [27.829, 31.706]

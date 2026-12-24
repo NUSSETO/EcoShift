@@ -217,6 +217,8 @@ export default function TaiwanView({ data, loading, error, retry, nowMs }) {
   const readingTime = latest?.time || forecast?.publish_time || null;
   const readingAgeMs = readingTime ? Math.max(0, nowMs - new Date(readingTime).getTime()) : null;
 
+  // Taipower only tells the load of now, so the curve grows while this is open.
+  const hasCurve = readings24h.length >= 6;
   const curveData = prepareCurveData(readings24h);
   const dailyData = prepareDailyData(dailyHistory);
   const dailyTickMap = new Map(dailyData.map((d) => [d.date, d.tick]));
@@ -312,18 +314,13 @@ export default function TaiwanView({ data, loading, error, retry, nowMs }) {
         </article>
 
         <div className="tw-right">
-          <article className="tw-card tw-card-chart">
+          {hasCurve && <article className="tw-card tw-card-chart">
             <div className="tw-card-header">
               <h2>過去 24 小時用電</h2>
               <span className="tw-card-sub">GW・台灣時間</span>
             </div>
             <div className="tw-chart-body">
-              {readings24h.length < 6 ? (
-                <div className="chart-empty" role="status">
-                  <p>打開時每 15 分鐘記一筆，一個多小時後就有圖。</p>
-                </div>
-              ) : (
-                <ResponsiveContainer width="100%" height="100%">
+              <ResponsiveContainer width="100%" height="100%">
                   <LineChart data={curveData} margin={{ top: 8, right: 16, left: 0, bottom: 2 }}>
                     <CartesianGrid stroke={colors.line} vertical={false} />
                     <XAxis
@@ -357,10 +354,9 @@ export default function TaiwanView({ data, loading, error, retry, nowMs }) {
                       isAnimationActive={false}
                     />
                   </LineChart>
-                </ResponsiveContainer>
-              )}
+              </ResponsiveContainer>
             </div>
-          </article>
+          </article>}
 
           <article className="tw-card tw-card-history">
             <div className="tw-card-header">
@@ -416,6 +412,7 @@ export default function TaiwanView({ data, loading, error, retry, nowMs }) {
 
       <footer className="tw-footer">
         <span>資料：台灣電力公司</span>
+        {!hasCurve && <span>24 小時用電圖：開著一個多小時後出現</span>}
       </footer>
     </>
   );

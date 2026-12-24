@@ -98,7 +98,8 @@ test('Taiwan opens first', async ({ page }) => {
   await expect(page.getByText('吃緊')).toBeVisible();
   await expect(page.getByText('太陽能')).toBeVisible();
   await expect(page.getByText('核能')).toHaveCount(0);
-  await expect(page.getByText('一個多小時後就有圖')).toBeVisible();
+  await expect(page.getByText('開著一個多小時後出現')).toBeVisible();
+  await expect(page.locator('.recharts-surface')).toHaveCount(1);
   await expect(page.getByText('無法更新即時負載與尖峰預測。')).toBeVisible();
 
   payload.readings_24h = [100, 80, 60, 40, 20, 0].map((minutes) => reading(minutes, 27));

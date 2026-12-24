@@ -14,6 +14,7 @@ import logging
 import math
 import os
 import re
+import statistics
 import tempfile
 import threading
 from datetime import date, datetime, timedelta, timezone
@@ -269,19 +270,26 @@ def parse_daily_csv(text: str) -> list[dict]:
         day = parse_roc_date(row.get("日期"))
         if day is None:
             continue
-        peak_gw = wan_kw_to_gw(row.get("尖峰負載(萬瓩)"))
-        if peak_gw is None:
+        peak = parse_float(row.get("尖峰負載(萬瓩)"))
+        if peak is None:
             continue
         resv_rate = parse_float(row.get("備轉容量率(%)"))
         iso_day = day.isoformat()
         by_date[iso_day] = {
             "date": iso_day,
-            "peak_gw": peak_gw,
+            "peak_gw": peak / 100.0,
             "reserve_rate": round(resv_rate, 2) if resv_rate is not None else None,
         }
 
     if not by_date:
         raise ValueError("Daily CSV contained no valid rows")
+
+    # The column is headed wan kW, but the file carries a tenth of that: 317.06
+    # for 30 November 2026, a day of 31.7 GW. Taiwan's daily peak lies between
+    # 20 and 45 GW, so the size of the figures tells which of the two it is.
+    size = 10 if statistics.median(row["peak_gw"] for row in by_date.values()) < 10 else 1
+    for row in by_date.values():
+        row["peak_gw"] = round(row["peak_gw"] * size, 3)
 
     return [by_date[k] for k in sorted(by_date)]
 
